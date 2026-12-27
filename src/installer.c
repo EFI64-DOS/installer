@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Built into the kernel. The userland API never exposes raw disk writes.
 #include "installer.h"
+#include "packages.h"
 #include "disk_controller.h"
 #include "fs.h"
 #include "efs.h"
@@ -424,7 +425,7 @@ static int addFile(Source *src, const char *path) {
 
 typedef struct {
     char *path;
-    int required, selected;
+    int required, selected, remote;
 } Item;
 
 static int validPath(const char *path) {
@@ -466,7 +467,7 @@ static int chooseFiles(Source *src) {
         if (count == 31)
             return 0;
         char mode = '!';
-        if (strchr("!+-", path[0]) && path[1] == ' ') {
+        if (strchr("!+-@", path[0]) && path[1] == ' ') {
             mode = path[0];
             path += 2;
         }
@@ -475,7 +476,8 @@ static int chooseFiles(Source *src) {
         for (unsigned i = 0; i < count; i++)
             if (!strcmp(items[i].path, path))
                 return 0;
-        items[count++] = (Item){path, mode == '!', mode != '-'};
+        if (mode == '@' && !PackageKnown(path)) return 0;
+        items[count++] = (Item){path, mode == '!', mode == '!' || mode == '+', mode == '@'};
     }
     if (!count)
         return 0;
@@ -483,16 +485,19 @@ static int chooseFiles(Source *src) {
     unsigned cursor = 0;
     for (;;) {
         heading("Choose files to install");
-        mvprintw(4, 3, "J/K move    Space toggle    Enter review disk changes    Q cancel");
+        mvprintw(4, 3, "J/K move    Space toggle    Enter prepare selected files    Q cancel");
         mvprintw(5, 3, "[*] required   [X] selected   [ ] omitted");
         unsigned first = cursor / 12 * 12;
         for (unsigned i = first; i < count && i < first + 12; i++) {
             if (cursor == i) attron(A_REVERSE);
-            mvprintw(7 + i - first, 3, "[%c] %.67s",
-                     items[i].required ? '*' : items[i].selected ? 'X' : ' ', items[i].path);
+            mvprintw(7 + i - first, 3, "[%c] %.50s%s",
+                     items[i].required ? '*' : items[i].selected ? 'X' : ' ', items[i].path,
+                     items[i].remote ? "  (GitHub + compile)" : "");
             if (cursor == i) attroff(A_REVERSE);
         }
         mvprintw(20, 3, "File %u of %u", cursor + 1, count);
+        if (items[cursor].remote)
+            mvprintw(21, 3, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
         int c = key();
         if (c == 'q') return -1;
         if (c == '\n' || c == '\r' || c == KEY_ENTER) break;
@@ -501,11 +506,18 @@ static int chooseFiles(Source *src) {
         if (c == ' ' && !items[cursor].required)
             items[cursor].selected = !items[cursor].selected;
     }
+    heading("Prepare files before disk review");
     char selected[4097];
     size_t used = 0;
     for (unsigned i = 0; i < count; i++) {
         if (!items[i].selected) continue;
-        if (!addFile(src, items[i].path)) return 0;
+        if (items[i].remote) {
+            File *file = &src->files[src->count];
+            if (!PackageBuild(items[i].path, &file->bytes, &file->size, progress))
+                return -2;
+            strcpy(file->path, items[i].path);
+            src->count++;
+        } else if (!addFile(src, items[i].path)) return 0;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
                          items[i].required ? "" : "+ ", items[i].path);
         if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
@@ -642,6 +654,11 @@ static void deploy(Target *t) {
     progress("Checking installation files and available space...");
     Source src = {0};
     int ready = chooseFiles(&src);
+    PackageCleanup();
+    if (ready > 0) FsSerialPrintf("Installer: Preparation complete\n");
+    if (ready == -2) FsSerialPrintf("Installer: Network build failed\n");
+    if (ready == -2)
+        notice("Network build failed. No disk changes. Retry or deselect online packages.");
     if (ready > 0 && !confirm(t))
         ready = -1;
     if (ready > 0)

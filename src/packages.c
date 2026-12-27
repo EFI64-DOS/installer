@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The installer uses its trusted bootstrap TCC with a private RAM filesystem.
+ * No compiler input is written to disk or looked up on a mounted target. */
+#include "packages.h"
+#include "download.h"
+#include "os_api.h"
+#include "edos.h"
+#include "ntp.h"
+#include "clock.h"
+#include "ip_stack.h"
+#include "mbedtls/sha256.h"
+#include <zlib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+extern void FsSerialPrintf(const char *, ...);
+extern int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *);
+extern const OsClockApi NativeClock;
+
+typedef struct { const char *repo, *revision, *digest, *paths; } Archive;
+typedef struct { const char *path; int curses; Archive parts[2]; } Package;
+static const Package packages[] = {
+#include "packages.inc"
+};
+
+static const Package *findPackage(const char *path) {
+    for (unsigned i = 0; i < sizeof(packages)/sizeof(*packages); i++)
+        if (!strcmp(path, packages[i].path)) return packages + i;
+    return NULL;
+}
+
+int PackageKnown(const char *path) { return findPackage(path) != NULL; }
+
+enum { MAX_FILES = 320, GZIP_LIMIT = 4<<20, TAR_LIMIT = 8<<20, OUTPUT_LIMIT = 2<<20 };
+typedef struct {
+    char name[100];
+    uint8_t *bytes;
+    uint32_t size;
+} Input;
+typedef struct { Input *file; unsigned pos; } Handle;
+typedef struct {
+    uint8_t gzip[GZIP_LIMIT], tar[TAR_LIMIT];
+    size_t used;
+    Input files[MAX_FILES], compiler, header, library, output;
+    unsigned count;
+    Handle fd[OS_FD_LIMIT];
+    char *args[MAX_FILES + 12];
+} Workspace;
+static Workspace *work;
+
+static int media(Input *file, const char *path) {
+    if (file->bytes) return 1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    long len = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
+    int ok = len > 0 && len <= GZIP_LIMIT && !fseek(fp, 0, SEEK_SET);
+    if (ok) {
+        file->bytes = malloc(len);
+        ok = file->bytes && fread(file->bytes, 1, len, fp) == (size_t)len;
+        file->size = len;
+    }
+    fclose(fp);
+    return ok;
+}
+
+void PackageCleanup(void) {
+    if (!work) return;
+    free(work->compiler.bytes);
+    free(work->header.bytes);
+    free(work->library.bytes);
+    free(work);
+    work = NULL;
+}
+
+/* Read only regular files named by the lock. Never extract tar paths to disk. */
+static int unpack(const Archive *a, size_t length) {
+    uint8_t *tar = work->tar + work->used;
+    z_stream z = {0};
+    z.next_in = work->gzip;
+    z.avail_in = length;
+    z.next_out = tar;
+    z.avail_out = TAR_LIMIT - work->used;
+    if (inflateInit2(&z, 31) != Z_OK) return 0;
+    int rc = inflate(&z, Z_FINISH);
+    inflateEnd(&z);
+    if (rc != Z_STREAM_END) return 0;
+    work->used += z.total_out;
+    uint8_t *end = tar + z.total_out;
+    mbedtls_sha256_context hash;
+    mbedtls_sha256_init(&hash);
+    if (mbedtls_sha256_starts(&hash, 0)) return 0;
+    for (const char *name = a->paths; *name;) {
+        const char *space = strchr(name, ' ');
+        if (!space || work->count >= MAX_FILES) return 0;
+        size_t n = space - name;
+        Input *file = &work->files[work->count++];
+        file->bytes = NULL;
+        for (uint8_t *p = tar; end - p >= 512 && *p;) {
+            if (p[135] || !memchr(p, 0, 100)) return 0;
+            unsigned long size = strtoul((char *)p + 124, NULL, 8);
+            if (size > (size_t)(end - p - 512)) return 0;
+            size_t padded = (size + 511) & ~(size_t)511;
+            if (padded > (size_t)(end - p - 512)) return 0;
+            char *rel = strchr((char *)p, '/');
+            if (rel && (p[156] == '0' || !p[156]) && strlen(++rel) == n && !memcmp(name, rel, n)) {
+                const char *base = strrchr(rel, '/');
+                strcpy(file->name, base ? base + 1 : rel);
+                file->bytes = p + 512;
+                file->size = size;
+                if (mbedtls_sha256_update(&hash, (uint8_t *)rel, n+1) ||
+                    mbedtls_sha256_update(&hash, (uint8_t *)&file->size, 4) ||
+                    mbedtls_sha256_update(&hash, file->bytes, file->size)) return 0;
+                break;
+            }
+            p += 512 + padded;
+        }
+        if (!file->bytes) return 0;
+        name = space + 1;
+    }
+    uint8_t digest[32];
+    if (mbedtls_sha256_finish(&hash, digest)) return 0;
+    mbedtls_sha256_free(&hash);
+    const char *hex = "0123456789abcdef";
+    for (int i = 0; i < 32; i++)
+        if (a->digest[2*i] != hex[digest[i] >> 4] || a->digest[2*i+1] != hex[digest[i] & 15])
+            return 0;
+    return 1;
+}
+
+static int fail(int code) { errno = code; return -1; }
+static int lastError(void) { return errno; }
+static Input *lookup(const char *name) {
+    while (!strncmp(name, "./", 2)) name += 2;
+    if (!strcmp(name, "out.exe")) return &work->output;
+    if (!strcmp(name, "curses.h") && work->header.bytes) return &work->header;
+    if (!strcmp(name, "pdc.a") && work->library.bytes) return &work->library;
+    for (unsigned i = 0; i < work->count; i++)
+        if (!strcmp(name, work->files[i].name)) return &work->files[i];
+    return NULL;
+}
+
+static int ramOpen(const char *name, int flags, ...) {
+    Input *file = lookup(name);
+    if (!file) return fail(ENOENT);
+    if ((flags & O_ACCMODE) != O_RDONLY && file != &work->output) return fail(EROFS);
+    for (int i = 3; i < OS_FD_LIMIT; i++) {
+        if (work->fd[i].file) continue;
+        work->fd[i] = (Handle){file, 0};
+        return i;
+    }
+    return fail(EMFILE);
+}
+static Handle *handle(int fd) {
+    return fd >= 3 && fd < OS_FD_LIMIT && work->fd[fd].file ? &work->fd[fd] : NULL;
+}
+static int ramClose(int fd) {
+    Handle *h = handle(fd);
+    if (!h) return fail(EBADF);
+    h->file = NULL;
+    return 0;
+}
+static _READ_WRITE_RETURN_TYPE ramRead(int fd, void *buf, size_t n) {
+    Handle *h = handle(fd);
+    if (!h) return fail(EBADF);
+    if (n > h->file->size - h->pos) n = h->file->size - h->pos;
+    memcpy(buf, h->file->bytes + h->pos, n);
+    h->pos += n;
+    return n;
+}
+static _READ_WRITE_RETURN_TYPE ramWrite(int fd, const void *buf, size_t n) {
+    Handle *h = handle(fd);
+    if (!h || h->file != &work->output) return fail(EBADF);
+    if (n > OUTPUT_LIMIT - h->pos) return fail(ENOSPC);
+    memcpy(h->file->bytes + h->pos, buf, n);
+    h->pos += n;
+    if (h->pos > h->file->size) h->file->size = h->pos;
+    return n;
+}
+static off_t ramSeek(int fd, off_t delta, int how) {
+    Handle *h = handle(fd);
+    if (!h) return fail(EBADF);
+    int64_t pos = how == SEEK_SET ? 0 : how == SEEK_CUR ? h->pos : h->file->size;
+    if (delta < -pos || delta > h->file->size - pos) return fail(EINVAL);
+    return h->pos = pos + delta;
+}
+static int info(Input *f, struct stat *st) {
+    if (!f) return fail(ENOENT);
+    *st = (struct stat){.st_mode = S_IFREG | 0644, .st_size = f->size};
+    return 0;
+}
+static int ramStat(const char *name, struct stat *st) { return info(lookup(name), st); }
+static int ramFstat(int fd, struct stat *st) {
+    Handle *h = handle(fd);
+    return h ? info(h->file, st) : fail(EBADF);
+}
+static int syncFile(int fd) { return handle(fd) ? 0 : fail(EBADF); }
+static int noDir(const char *path, mode_t mode) { return fail(EROFS); }
+static int noKey(KbdEvent *event) { return 0; }
+static char noChar(void) { return 0; }
+static void logText(const char *s) { FsSerialPrintf("%s", s); }
+static const OsFileApi ram = {ramOpen,ramRead,ramWrite,ramSeek,ramClose,ramFstat,ramStat,syncFile,noDir};
+static OsApi compilerApi = {
+    .Magic = OS_API_MAGIC, .Malloc = malloc, .Free = free, .Files = &ram,
+    .LastError = lastError, .Clock = &NativeClock, .PollKey = noKey,
+    .GetChar = noChar, .Print = logText
+};
+
+static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
+    char **args = work->args;
+    int argc = 0;
+    args[argc++] = "TCC.EXE";
+    args[argc++] = "-I.";
+    args[argc++] = "--stack";
+    args[argc++] = "1048576";
+    if (!strcmp(package->path,"/NANO.EXE")) {
+        args[argc++] = "-DHAVE_CONFIG_H=1";
+        args[argc++] = "-D_DEFAULT_SOURCE=1";
+    }
+    for (unsigned i = 0; i < work->count; i++) {
+        char *name = work->files[i].name;
+        const char *ext = strrchr(name, '.');
+        if (ext && !strcmp(ext, ".c")) args[argc++] = name;
+    }
+    if (package->curses) args[argc++] = "pdc.a";
+    args[argc++] = "-o";
+    args[argc++] = "out.exe";
+    args[argc] = NULL;
+    memset(work->fd, 0, sizeof(work->fd));
+    work->output.size = 0;
+    work->output.bytes = malloc(OUTPUT_LIMIT);
+    if (!work->output.bytes) return 0;
+    int rc = ExecEdosProgram(work->compiler.bytes, work->compiler.size, args, &compilerApi);
+    EdosExecHeader *h = (EdosExecHeader *)work->output.bytes;
+    if (rc || work->output.size < sizeof(*h) || h->magic != EDOS_MAGIC ||
+        h->version != EDOS_VERSION || h->reloc_offset > work->output.size ||
+        h->reloc_offset + (uint64_t)h->reloc_count * 8 != work->output.size) {
+        free(work->output.bytes);
+        return 0;
+    }
+    *bytes = work->output.bytes;
+    *size = work->output.size;
+    return 1;
+}
+
+int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progress)(const char *)) {
+    const Package *package = findPackage(path);
+    if (!package) return 0;
+    if (!work) {
+        progress("Acquiring DHCP lease and setting UTC for HTTPS...");
+        uint64_t sample;
+        if (!ClockHasTimeSample()) {
+            if (NtpQueryHost(0, "pool.ntp.org", &sample)) return 0;
+            ClockSetRealtime(sample);
+        } else if (IpDhcp(0)) return 0;
+        work = malloc(sizeof(*work));
+        if (!work) return 0;
+        work->compiler.bytes = work->header.bytes = work->library.bytes = NULL;
+        if (!media(&work->compiler, "C:/TCC.EXE")) return 0;
+    }
+    if (package->curses && (!media(&work->header,"C:/curses.h") ||
+                             !media(&work->library,"C:/libpdcurses.a"))) return 0;
+    work->count = work->used = 0;
+    char message[96];
+    for (unsigned i = 0; i < 2 && package->parts[i].repo; i++) {
+        const Archive *a = &package->parts[i];
+        snprintf(message, sizeof(message), "Downloading %s from GitHub for %s...", a->repo, path);
+        progress(message);
+        size_t length;
+        if (!GithubArchive(a->repo, a->revision, work->gzip, GZIP_LIMIT, &length)) return 0;
+        progress("Checking source files against the installer SHA-256 lock...");
+        if (!unpack(a, length)) return 0;
+    }
+    snprintf(message, sizeof(message), "Compiling %s in RAM with TinyCC...", path);
+    progress(message);
+    return compile(package, bytes, size);
+}
