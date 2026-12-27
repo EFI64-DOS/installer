@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Built into the kernel. The userland API never exposes raw disk writes.
+#include "installer.h"
+#include "disk_controller.h"
+#include "fs.h"
+#include "efs.h"
+#include "os_api.h"
+#include "keyboard.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <curses.h>
+
+int InstallerActive;
+extern OsFramebuffer ConsoleFramebuffer(void);
+extern void ConsoleResetAnsi(void);
+uint32_t fb_width(void) { return ConsoleFramebuffer().width; }
+uint32_t fb_height(void) { return ConsoleFramebuffer().height; }
+
+enum { MIB = 2048, ESP_SIZE = 16 * MIB, MIN_SIZE = 24 * MIB, CHUNK = 128 };
+#pragma pack(push, 1)
+typedef struct {
+    UINT8 active, begin[3], type, end[3];
+    UINT32 start, count;
+} Part;
+#pragma pack(pop)
+#pragma pack(push, 1)
+typedef struct {
+    UINT8 code[440], signature[6];
+    Part p[4];
+    UINT16 magic;
+} Mbr;
+#pragma pack(pop)
+_Static_assert(sizeof(Mbr) == 512, "MBR layout");
+
+typedef struct {
+    unsigned disk;
+    UINT32 capacity;
+    char model[41], serial[21];
+    Mbr original, plan;
+    int esp, efs;
+} Target;
+
+static void heading(const char *title) {
+    erase();
+    attron(COLOR_PAIR(1) | A_BOLD);
+    mvprintw(1, 3, "EFI64-DOS    /    %s", title);
+    attroff(COLOR_PAIR(1) | A_BOLD);
+    mvhline(2, 3, '-', COLS - 6);
+}
+
+static int key(void) {
+    refresh();
+    int k = getch();
+    return k >= 'A' && k <= 'Z' ? k + 32 : k;
+}
+
+static void notice(const char *text) {
+    mvprintw(20, 3, "%s", text);
+    mvprintw(22, 3, "Press any key to continue.");
+    key();
+}
+
+static int prompt(const char *label, char *buf, unsigned limit) {
+    unsigned n = 0;
+    for (;;) {
+        buf[n] = 0;
+        move(20, 3);
+        clrtoeol();
+        printw("%s%s_", label, buf);
+        int c = key();
+        if (c == '\n' || c == '\r' || c == KEY_ENTER)
+            return n != 0;
+        if (c == KEY_BACKSPACE || c == 8 || c == 127) {
+            if (n)
+                --n;
+        } else if (c == 27 || c == 'q')
+            return 0;
+        else if (c >= 32 && c <= 126 && n < limit)
+            buf[n++] = (char)c;
+    }
+}
+
+static int selectDisk(Target *t) {
+    unsigned selected = 0;
+    for (;;) {
+        heading("Choose a physical disk");
+        mvprintw(4, 3, "J/K or arrows move    Enter selects    Q exits");
+        unsigned first = selected / 12 * 12;
+        for (unsigned d = first; d < DiskCount() && d < first + 12; ++d) {
+            UINT32 sectors;
+            char model[41], serial[21];
+            if (d == selected)
+                attron(A_REVERSE);
+            move(6 + d - first, 3);
+            printw("Disk %u   ", d);
+            if ((int)d == FsSystemDisk())
+                printw("Running system - protected");
+            else if (!DiskIdentify(d, &sectors, model, serial))
+                printw("Unsupported disk geometry");
+            else
+                printw("%8u MiB    %-28.28s  %.20s", sectors / MIB, model, serial);
+            if (d == selected)
+                attroff(A_REVERSE);
+        }
+        if (!DiskCount())
+            mvprintw(6, 3, "No writable disks detected.");
+        int c = key();
+        if (c == 'q')
+            return 0;
+        if ((c == 'j' || c == KEY_DOWN) && selected + 1 < DiskCount())
+            ++selected;
+        if ((c == 'k' || c == KEY_UP) && selected)
+            --selected;
+        if ((c == '\n' || c == KEY_ENTER) && selected < DiskCount() &&
+            (int)selected != FsSystemDisk()) {
+            t->disk = selected;
+            if (DiskIdentify(selected, &t->capacity, t->model, t->serial))
+                return 1;
+            notice("Requires 512-byte sectors within the controller's MBR range.");
+        }
+    }
+}
+
+static int loadTable(Target *t) {
+    UINT8 sector[512];
+    if (t->capacity < MIB + MIN_SIZE || !DiskReadSectors(t->disk, 0, 1, &t->original) ||
+        !DiskReadSectors(t->disk, 1, 1, sector) || !memcmp(sector, "EFI PART", 8) ||
+        !DiskReadSectors(t->disk, t->capacity - 1, 1, sector) || !memcmp(sector, "EFI PART", 8))
+        return 0;
+    t->plan = t->original;
+    if (t->plan.magic != 0xaa55) {
+        memset(t->plan.p, 0, sizeof t->plan.p);
+        return 1;
+    }
+    for (int i = 0; i < 4; ++i) {
+        Part a = t->plan.p[i];
+        if (!a.type)
+            continue;
+        if (a.type == 0xee || a.type == 5 || a.type == 0x0f || a.type == 0x85 || a.start < 49 ||
+            a.start >= t->capacity || !a.count || a.count > t->capacity - a.start)
+            return 0;
+        for (int j = 0; j < i; ++j) {
+            Part b = t->plan.p[j];
+            if (b.type && a.start < b.start + b.count && b.start < a.start + a.count)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static Part part(UINT8 type, UINT32 start, UINT32 count) {
+    return (Part){type == 0xef ? 0x80 : 0, {254, 255, 255}, type, {254, 255, 255}, start, count};
+}
+
+static void table(Target *t, int selected) {
+    mvprintw(4, 3, "Disk %u    %u MiB    %.28s    %.20s", t->disk, t->capacity / MIB, t->model,
+             t->serial);
+    mvprintw(6, 3, "Slot     Type          Start LBA       Sectors        MiB");
+    for (int i = 0; i < 4; ++i) {
+        Part a = t->plan.p[i];
+        if (i == selected)
+            attron(A_REVERSE);
+        mvprintw(7 + i, 3, " %d       ", i + 1);
+        if (!a.type)
+            printw("Unused");
+        else
+            printw("%02X %-8s %11u   %11u   %8u", a.type,
+                   a.type == 0xef   ? "ESP"
+                   : a.type == 0xea ? "EFS"
+                   : a.type == 0xda ? "Area"
+                                    : "",
+                   a.start, a.count, a.count / MIB);
+        if (i == selected)
+            attroff(A_REVERSE);
+    }
+}
+
+// Find the largest MiB-aligned gap. A temporary region is only ever
+// committed after splitting it into the boot and system partitions.
+static Part gap(Target *t) {
+    Part best = {0};
+    for (int i = -1; i < 4; ++i) {
+        UINT64 start = MIB;
+        if (i >= 0) {
+            Part a = t->plan.p[i];
+            if (!a.type)
+                continue;
+            start = ((UINT64)a.start + a.count + MIB - 1) / MIB * MIB;
+        }
+        UINT32 end = t->capacity;
+        for (int j = 0; j < 4; ++j) {
+            Part a = t->plan.p[j];
+            if (!a.type)
+                continue;
+            if (a.start <= start && start < a.start + a.count)
+                end = 0;
+            if (a.start >= start && a.start < end)
+                end = a.start;
+        }
+        if (end > start && end - start > best.count)
+            best = part(0xda, start, end - start);
+    }
+    return best;
+}
+
+// Reinstall in place only for an unambiguous EFI64-DOS pair. A generic
+// ESP may belong to another OS and must never be selected implicitly.
+static int pairedEsp(Target *t, int selected) {
+    Part e = t->plan.p[selected];
+    if (e.type != 0xea || e.count < 8 * MIB || e.count % 8 ||
+        memcmp(t->original.code + 432, "EFI64BL1", 8))
+        return -1;
+    int found = -1;
+    for (int i = 0; i < 4; ++i) {
+        Part a = t->plan.p[i];
+        if (i == selected)
+            continue;
+        if (a.type == 0xea)
+            return -1;
+        if (a.type != 0xef)
+            continue;
+        UINT8 sector[512];
+        if (found >= 0 || a.count != ESP_SIZE || a.start + a.count != e.start ||
+            !DiskReadSectors(t->disk, a.start, 1, sector) || memcmp(sector + 432, "EFI64VB1", 8) ||
+            memcmp(sector + 446, "EFS1", 4))
+            return -1;
+        found = i;
+    }
+    return found;
+}
+
+static int partition(Target *t) {
+    int s = 0, created = -1;
+    for (;;) {
+        heading("Plan partitions    /    No changes written");
+        table(t, s);
+        mvprintw(12, 3, "J/K select slot    D delete slot    C create in largest gap");
+        mvprintw(13, 3, "I install inside selected region    W use entire disk");
+        mvprintw(14, 3, "Q discard and return to disks");
+        int paired = pairedEsp(t, s);
+        if (paired >= 0) {
+            mvprintw(16, 3, "I reinstalls into EFS slot %d and reformats its ESP in slot %d.",
+                     s + 1, paired + 1);
+        } else {
+            mvprintw(16, 3, "Installation splits the region into a 16 MiB ESP and EFS.");
+            mvprintw(17, 3, "Requires 24 MiB and one additional unused MBR slot.");
+        }
+        int c = key();
+        if (c == 'q')
+            return 0;
+        if (c == 'j' || c == KEY_DOWN)
+            s = (s + 1) % 4;
+        if (c == 'k' || c == KEY_UP)
+            s = (s + 3) % 4;
+        if (c == 'd') {
+            memset(t->plan.p + s, 0, sizeof(Part));
+            if (created == s)
+                created = -1;
+        }
+        if (c == 'c') {
+            Part area = gap(t);
+            if (created >= 0 || t->plan.p[s].type || area.count < MIN_SIZE) {
+                notice("Select a free slot and leave a gap of at least 24 MiB.");
+                continue;
+            }
+            char label[64], text[12];
+            snprintf(label, sizeof label, "Size in MiB (24 to %u): ", area.count / MIB);
+            if (!prompt(label, text, 10))
+                continue;
+            char *end;
+            unsigned long n = strtoul(text, &end, 10);
+            if (*end || n < 24 || n > area.count / MIB) {
+                notice("Invalid size.");
+                continue;
+            }
+            area.count = n * MIB;
+            t->plan.p[s] = area;
+            created = s;
+        }
+        if (c != 'w' && c != 'i')
+            continue;
+        if (c == 'i' && paired >= 0 && created < 0) {
+            for (int i = 0; i < 4; ++i)
+                t->plan.p[i].active = i == paired ? 0x80 : 0;
+            t->esp = paired;
+            t->efs = s;
+            return 1;
+        }
+        if (c == 'w') {
+            memset(t->plan.p, 0, sizeof t->plan.p);
+            s = 0;
+            t->plan.p[0] = part(0xda, MIB, t->capacity - MIB);
+            created = 0;
+        }
+        Part area = t->plan.p[s];
+        if (!area.type || area.count < MIN_SIZE || (created >= 0 && created != s)) {
+            notice("Select the new area or an existing region of at least 24 MiB.");
+            continue;
+        }
+        int other = -1, conflict = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (i == s)
+                continue;
+            Part a = t->plan.p[i];
+            if (!a.type && other < 0)
+                other = i;
+            if (a.type == 0xef || a.type == 0xea)
+                conflict = 1;
+        }
+        if (conflict || other < 0) {
+            notice("Requires a free slot and no other ESP or EFS on the target.");
+            continue;
+        }
+        for (int i = 0; i < 4; ++i)
+            t->plan.p[i].active = 0;
+        t->esp = s;
+        t->efs = other;
+        t->plan.p[s] = part(0xef, area.start, ESP_SIZE);
+        t->plan.p[other] = part(0xea, area.start + ESP_SIZE, (area.count - ESP_SIZE) & ~7u);
+        return 1;
+    }
+}
+
+static int confirm(Target *t) {
+    heading("Review final partition table");
+    table(t, -1);
+    attron(COLOR_PAIR(2) | A_BOLD);
+    mvprintw(12, 3, "WARNING: Replace MBR, active flags and boot sectors 1-48.");
+    mvprintw(13, 3, "Format slots %d and %d. Their existing data will be lost.", t->esp + 1,
+             t->efs + 1);
+    attroff(COLOR_PAIR(2) | A_BOLD);
+    for (int i = 0; i < 4; ++i) {
+        Part old = t->original.p[i], next = t->plan.p[i];
+        if (t->original.magic == 0xaa55 && old.type && (i == t->esp || i == t->efs || !next.type))
+            mvprintw(14 + i, 3, "Remove old slot %d  type %02X  LBA %u  sectors %u", i + 1,
+                     old.type, old.start, old.count);
+    }
+    char label[80], expected[24], typed[24];
+    snprintf(expected, sizeof expected, "install %u", t->disk);
+    snprintf(label, sizeof label, "Type '%s' and Enter to write, Q cancels: ", expected);
+    return prompt(label, typed, 23) && !strcmp(expected, typed);
+}
+
+static void deploy(Target *t);
+
+void RunInstaller(void) {
+    if (FsSystemDisk() == -2) {
+        printf("No verified EFS installation source.\n");
+        return;
+    }
+    InstallerActive = 1;
+    SCREEN *screen = newterm(NULL, NULL, NULL);
+    if (!screen) {
+        InstallerActive = 0;
+        return;
+    }
+    cbreak();
+    noecho();
+    keypad(stdscr, TRUE);
+    curs_set(0);
+    if (has_colors()) {
+        start_color();
+        init_pair(1, COLOR_CYAN, COLOR_BLACK);
+        init_pair(2, COLOR_RED, COLOR_BLACK);
+    }
+    Target t;
+    while (selectDisk(&t)) {
+        if (!loadTable(&t)) {
+            notice("Unreadable, too small, GPT, extended or invalid MBR disk.");
+            continue;
+        }
+        if (partition(&t))
+            deploy(&t);
+    }
+    endwin();
+    delscreen(screen);
+    InstallerActive = 0;
+    ConsoleResetAnsi();
+    clearerr(stdin);
+}
+
+typedef struct {
+    char path[256];
+    UINT8 *bytes;
+    UINT32 size;
+} File;
+
+typedef struct {
+    UINT8 *esp;
+    File files[32];
+    unsigned count;
+} Source;
+
+static void progress(const char *text) {
+    move(8, 3);
+    clrtoeol();
+    addstr(text);
+    refresh();
+    FsSerialPrintf("Installer: %s\n", text);
+}
+
+// Snapshot all inputs before formatting. Only the manifest's system files
+// are installed, never private files added to C: after boot.
+static int addFile(Source *src, const char *path) {
+    if (src->count == 32 || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
+        strchr(path, ':') || strstr(path, "//") || strstr(path, "/./") || strstr(path, "/../"))
+        return 0;
+    FsDirEntry entry;
+    char source[256] = "C:";
+    strcpy(source + 2, path);
+    if (!FsFindPath((const CHAR8 *)source, &entry) || entry.Drive != 2 || entry.IsDirectory ||
+        entry.FileSize > 32 * 1024 * 1024 || (!src->count && entry.FileSize > 4096))
+        return 0;
+    File *file = &src->files[src->count++];
+    strcpy(file->path, path);
+    file->size = entry.FileSize;
+    file->bytes = malloc(file->size + 1);
+    if (!file->bytes)
+        return 0;
+    file->bytes[file->size] = 0;
+    return FsReadFile(&entry, file->bytes, file->size) == file->size;
+}
+
+typedef struct {
+    char *path;
+    int required, selected;
+} Item;
+
+static int validPath(const char *path) {
+    if (path[0] != '/' || strlen(path) > 253 || !strcmp(path, "/INSTALL.LST"))
+        return 0;
+    unsigned n = 0;
+    for (const char *p = path + 1;; ++p) {
+        if (!*p || *p == '/') {
+            if (!n || n > 55 || p[-1] == '.' || p[-1] == ' ')
+                return 0;
+            if (!*p)
+                return 1;
+            n = 0;
+        } else if (*p < 32 || *p > 126 || strchr("\\:*?\"|<>", *p))
+            return 0;
+        else
+            ++n;
+    }
+}
+
+// Parse a private snapshot. Legacy plain paths are mandatory. The kernel
+// must always be first and the on-target list contains only installed files.
+static int chooseFiles(Source *src) {
+    if (!FsFlushWrites() || !addFile(src, "/INSTALL.LST"))
+        return 0;
+    File *list = &src->files[0];
+    char *line = (char *)list->bytes;
+    if (memchr(line, 0, list->size))
+        return 0;
+    Item items[31];
+    unsigned count = 0;
+    while (*line) {
+        char *path = line;
+        line += strcspn(path, "\r\n");
+        while (*line == '\r' || *line == '\n')
+            *line++ = 0;
+        if (!*path || *path == '#')
+            continue;
+        if (count == 31)
+            return 0;
+        char mode = '!';
+        if (strchr("!+-", path[0]) && path[1] == ' ') {
+            mode = path[0];
+            path += 2;
+        }
+        if ((!count && mode != '!') || !validPath(path))
+            return 0;
+        for (unsigned i = 0; i < count; i++)
+            if (!strcmp(items[i].path, path))
+                return 0;
+        items[count++] = (Item){path, mode == '!', mode != '-'};
+    }
+    if (!count)
+        return 0;
+
+    unsigned cursor = 0;
+    for (;;) {
+        heading("Choose files to install");
+        mvprintw(4, 3, "J/K move    Space toggle    Enter review disk changes    Q cancel");
+        mvprintw(5, 3, "[*] required   [X] selected   [ ] omitted");
+        unsigned first = cursor / 12 * 12;
+        for (unsigned i = first; i < count && i < first + 12; i++) {
+            if (cursor == i) attron(A_REVERSE);
+            mvprintw(7 + i - first, 3, "[%c] %.67s",
+                     items[i].required ? '*' : items[i].selected ? 'X' : ' ', items[i].path);
+            if (cursor == i) attroff(A_REVERSE);
+        }
+        mvprintw(20, 3, "File %u of %u", cursor + 1, count);
+        int c = key();
+        if (c == 'q') return -1;
+        if (c == '\n' || c == '\r' || c == KEY_ENTER) break;
+        if ((c == 'j' || c == KEY_DOWN) && cursor + 1 < count) cursor++;
+        if ((c == 'k' || c == KEY_UP) && cursor) cursor--;
+        if (c == ' ' && !items[cursor].required)
+            items[cursor].selected = !items[cursor].selected;
+    }
+    char selected[4097];
+    size_t used = 0;
+    for (unsigned i = 0; i < count; i++) {
+        if (!items[i].selected) continue;
+        if (!addFile(src, items[i].path)) return 0;
+        int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
+                         items[i].required ? "" : "+ ", items[i].path);
+        if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
+        used += n;
+    }
+    UINT8 *snapshot = malloc(used + 1);
+    if (!snapshot) return 0;
+    memcpy(snapshot, selected, used + 1);
+    free(list->bytes);
+    list->bytes = snapshot;
+    list->size = used;
+    return 1;
+}
+
+static int prepare(Target *t, Source *src) {
+    if (src->count < 2 || src->files[1].size < 112 || memcmp(src->files[1].bytes, "MZ", 2))
+        return 0;
+    UINT64 blocks = t->plan.p[t->efs].count / 8;
+    UINT64 needed = 1 + (blocks + 32767) / 32768 + 256 + 32;
+    for (unsigned i = 0; i < src->count; ++i)
+        needed += (src->files[i].size + 4095) / 4096;
+    if (needed > blocks)
+        return 0;
+
+    progress("Reading firmware loader and boot menu...");
+    src->esp = malloc(ESP_SIZE * 512);
+    if (!src->esp)
+        return 0;
+    for (unsigned i = 0; i < ESP_SIZE; i += CHUNK)
+        if (!FsReadEsp(i, CHUNK, src->esp + i * 512))
+            return 0;
+    UINT8 *vbr = src->esp;
+    if (memcmp(vbr + 432, "EFI64VB1", 8) ||
+        memcmp(vbr + 510,
+               "\x55\xaa"
+               "E64S",
+               6) ||
+        memcmp(vbr + 446, "EFS1", 4) || vbr[19] != 0 || vbr[20] != 128)
+        return 0;
+    // The VBR and MBR share their first stage, with bytes 3..89 reserved
+    // for the FAT BPB. Preserve the target disk signature and other slots.
+    memcpy(t->plan.code, vbr, 432);
+    memset(t->plan.code + 3, 0, 87);
+    memcpy(t->plan.code + 432, "EFI64BL1", 8);
+    t->plan.magic = 0xaa55;
+    UINT32 hidden = t->plan.p[t->esp].start;
+    memcpy(vbr + 28, &hidden, 4);
+    memcpy(vbr + 454, &blocks, 4);
+
+    // Reject a changed target immediately before the first write.
+    Mbr current;
+    UINT32 capacity;
+    char model[41], serial[21];
+    return (int)t->disk != FsSystemDisk() && DiskIdentify(t->disk, &capacity, model, serial) &&
+           capacity == t->capacity && !strcmp(t->serial, serial) && !strcmp(t->model, model) &&
+           DiskReadSectors(t->disk, 0, 1, &current) &&
+           !memcmp(&current, &t->original, sizeof current);
+}
+
+static int writeVerified(Target *t, UINT32 start, UINT32 count, const void *buf) {
+    static UINT8 check[CHUNK * 512];
+    if ((int)t->disk == FsSystemDisk() || !count || count > CHUNK || start >= t->capacity ||
+        count > t->capacity - start)
+        return 0;
+    return DiskWriteSectors(t->disk, start, count, buf) &&
+           DiskReadSectors(t->disk, start, count, check) && !memcmp(buf, check, count * 512);
+}
+
+static int targetRead(void *ctx, uint64_t b, void *data) {
+    Target *t = ctx;
+    Part p = t->plan.p[t->efs];
+    return b >= p.count / 8 || !DiskReadSectors(t->disk, p.start + b * 8, 8, data);
+}
+
+static int targetWrite(void *ctx, uint64_t b, const void *data) {
+    Target *t = ctx;
+    Part p = t->plan.p[t->efs];
+    return b >= p.count / 8 || !writeVerified(t, p.start + b * 8, 8, data);
+}
+
+static int populate(Efs *fs, Source *src) {
+    for (unsigned i = 0; i < src->count; ++i) {
+        File *file = &src->files[i];
+        for (char *p = file->path + 1; *p; ++p) {
+            if (*p != '/')
+                continue;
+            *p = 0;
+            int rc = efs_create(fs, file->path, EFS_DIR);
+            *p = '/';
+            if (rc && rc != EFS_EXISTS)
+                return 0;
+        }
+        if (efs_create(fs, file->path, EFS_FILE) ||
+            efs_write(fs, file->path, 0, file->bytes, file->size))
+            return 0;
+    }
+    return 1;
+}
+
+static int install(Target *t, Source *src) {
+    progress("Formatting EFS and copying system files...");
+    EfsDevice dev = {t, t->plan.p[t->efs].count / 8, targetRead, targetWrite, NULL};
+    EfsSuperblock sb;
+    if (efs_format(&dev, 4096) || targetRead(t, 0, &sb))
+        return 0;
+    UINT32 id;
+    __asm__ volatile("rdtsc" : "=a"(id) : : "edx");
+    if (!id)
+        id = 1;
+    memcpy(sb.reserved, &id, 4);
+    if (targetWrite(t, 0, &sb))
+        return 0;
+    Efs *fs = NULL;
+    if (efs_mount(&fs, &dev))
+        return 0;
+    int ok = populate(fs, src);
+    efs_unmount(fs);
+    if (!ok || efs_mount(&fs, &dev))
+        return 0;
+    efs_unmount(fs);
+
+    progress("Writing and verifying the FAT16 EFI system partition...");
+    for (UINT32 i = 0; i < ESP_SIZE; i += CHUNK)
+        if (!writeVerified(t, t->plan.p[t->esp].start + i, CHUNK, src->esp + i * 512))
+            return 0;
+    progress("Writing BIOS loader and committing the partition table...");
+    return writeVerified(t, 1, 48, src->esp + 512) && DiskFlush(t->disk) &&
+           writeVerified(t, 0, 1, &t->plan) && DiskFlush(t->disk);
+}
+
+static void deploy(Target *t) {
+    heading("Install EFI64-DOS");
+    mvprintw(5, 3, "Disk %u    %.40s    %.20s", t->disk, t->model, t->serial);
+    progress("Checking installation files and available space...");
+    Source src = {0};
+    int ready = chooseFiles(&src);
+    if (ready > 0 && !confirm(t))
+        ready = -1;
+    if (ready > 0)
+        heading("Install EFI64-DOS");
+    if (ready <= 0 || !prepare(t, &src)) {
+        free(src.esp);
+        for (unsigned i = 0; i < src.count; ++i)
+            free(src.files[i].bytes);
+        if (ready >= 0)
+            notice("Source, space or target check failed. No installation writes.");
+        return;
+    }
+    int ok = install(t, &src);
+    progress(ok ? "Installation complete. All writes verified."
+                : "Installation failed. The target may be incomplete.");
+    // The old mounted volumes and open handles are stale after repartitioning.
+    // Never resume the shell with that state.
+    mvprintw(11, 3, "Remove the installation medium before booting the target.");
+    mvprintw(13, 3, "Press R to restart, or power off the machine.");
+    while (key() != 'r') {
+    }
+    __asm__ volatile("cli; outb %0, $0x64" : : "a"((UINT8)0xfe));
+    for (;;)
+        __asm__ volatile("hlt");
+}

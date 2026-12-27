@@ -1,0 +1,31 @@
+# EFI64-DOS installer
+
+This component builds into the kernel so the installer can access the disk drivers. The menu and the shell command `install` both start the same PDCursesMod interface. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
+
+## Customize installation media
+
+Edit [INSTALL.LST](INSTALL.LST) or pass a separate profile to CMake. Each line selects one absolute EFS path. Omit a file to leave it on the source medium only. Place a space between the marker and path.
+
+| Entry | Result |
+| --- | --- |
+| `! /AUTOEXEC.BAT` | Required on every installation |
+| `+ /TCC.EXE` | Selected by default |
+| `- /DEMO.C` | Offered but initially unchecked |
+| `?+ /DOOM.EXE` | Selected when present on the source medium |
+
+A leading `?` allows the image builder to skip a missing input. All other missing files fail the build. Use `#` for comment lines. The builder inserts the kernel from `blcfg.plist` first. It also creates the on-disk `/INSTALL.LST`. Leave both entries out of the source profile.
+
+For example, from the configured workspace, include your own program by adding `+ /TOOLS.EXE` to your profile and building with
+
+```sh
+cmake -S system -B cmake-build-debug \
+  -DINSTALLER_MANIFEST="$PWD/my-profile.lst" \
+  -DINSTALLER_EXTRA_FILES="$PWD/TOOLS.EXE"
+cmake --build cmake-build-debug --target bootdisk bootiso -j4
+```
+
+Extra inputs use their basenames on EFS. Use a quoted semicolon-separated list for multiple files. The generated manifest allows 31 files including the kernel, up to 4096 bytes in total. Paths use printable ASCII and are limited to 253 bytes with at most 55 bytes per component.
+
+## At installation time
+
+After planning partitions, use J/K or the arrow keys and Space to change optional selections. Enter opens the final disk review. Q cancels before writing. The installer snapshots selected inputs from C and checks target capacity and identity before formatting. It writes a filtered manifest so future installations from that disk only offer files that were copied. Older unmarked paths remain required. The bootloader and configuration are installed with the ESP independently of the file list.
