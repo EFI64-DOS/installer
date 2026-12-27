@@ -3,6 +3,8 @@
 #include "installer.h"
 #include "packages.h"
 #include "disk_controller.h"
+#include "gpt.h"
+#include <zlib.h>
 #include "fs.h"
 #include "efs.h"
 #include "os_api.h"
@@ -39,7 +41,8 @@ typedef struct {
     UINT32 capacity;
     char model[41], serial[21];
     Mbr original, plan;
-    int esp, efs;
+    int esp, efs, gpt;
+    UINT32 end; // exclusive end of space available for partitions
 } Target;
 
 static void heading(const char *title) {
@@ -118,22 +121,29 @@ static int selectDisk(Target *t) {
             t->disk = selected;
             if (DiskIdentify(selected, &t->capacity, t->model, t->serial))
                 return 1;
-            notice("Requires 512-byte sectors within the controller's MBR range.");
+            notice("Requires 512-byte sectors within the controller's LBA range.");
         }
     }
 }
 
-static int loadTable(Target *t) {
+static int loadTable(Target *t, int uefi) {
     UINT8 sector[512];
     if (t->capacity < MIB + MIN_SIZE || !DiskReadSectors(t->disk, 0, 1, &t->original) ||
         !DiskReadSectors(t->disk, 1, 1, sector) || !memcmp(sector, "EFI PART", 8) ||
         !DiskReadSectors(t->disk, t->capacity - 1, 1, sector) || !memcmp(sector, "EFI PART", 8))
         return 0;
     t->plan = t->original;
-    if (t->plan.magic != 0xaa55) {
-        memset(t->plan.p, 0, sizeof t->plan.p);
-        return 1;
-    }
+    // Never convert a populated MBR or overwrite an unrecognized boot sector.
+    static const Mbr empty;
+    int blank = !memcmp(&t->original, &empty, sizeof empty) ||
+                (t->original.magic == 0xaa55 &&
+                 !memcmp(t->original.p, empty.p, sizeof empty.p) &&
+                 !memcmp(t->original.code, empty.code, sizeof empty.code));
+    t->gpt = blank && uefi;
+    t->end = t->capacity - (t->gpt ? GPT_TAIL : 0);
+    if (t->end < MIB + MIN_SIZE) return 0;
+    if (blank) return 1;
+    if (t->original.magic != 0xaa55) return 0;
     for (int i = 0; i < 4; ++i) {
         Part a = t->plan.p[i];
         if (!a.type)
@@ -157,6 +167,7 @@ static Part part(UINT8 type, UINT32 start, UINT32 count) {
 static void table(Target *t, int selected) {
     mvprintw(4, 3, "Disk %u    %u MiB    %.28s    %.20s", t->disk, t->capacity / MIB, t->model,
              t->serial);
+    mvprintw(5, 3, "%s", t->gpt ? "GPT  /  UEFI boot" : "MBR  /  BIOS and UEFI boot");
     mvprintw(6, 3, "Slot     Type          Start LBA       Sectors        MiB");
     for (int i = 0; i < 4; ++i) {
         Part a = t->plan.p[i];
@@ -165,13 +176,15 @@ static void table(Target *t, int selected) {
         mvprintw(7 + i, 3, " %d       ", i + 1);
         if (!a.type)
             printw("Unused");
-        else
-            printw("%02X %-8s %11u   %11u   %8u", a.type,
-                   a.type == 0xef   ? "ESP"
-                   : a.type == 0xea ? "EFS"
-                   : a.type == 0xda ? "Area"
-                                    : "",
-                   a.start, a.count, a.count / MIB);
+        else {
+            const char *name = a.type == 0xef ? "ESP" : a.type == 0xea ? "EFS" :
+                               a.type == 0xda ? "Area" : "";
+            if (t->gpt)
+                printw("%-11s", name);
+            else
+                printw("%02X %-8s", a.type, name);
+            printw(" %11u   %11u   %8u", a.start, a.count, a.count / MIB);
+        }
         if (i == selected)
             attroff(A_REVERSE);
     }
@@ -189,7 +202,7 @@ static Part gap(Target *t) {
                 continue;
             start = ((UINT64)a.start + a.count + MIB - 1) / MIB * MIB;
         }
-        UINT32 end = t->capacity;
+        UINT32 end = t->end;
         for (int j = 0; j < 4; ++j) {
             Part a = t->plan.p[j];
             if (!a.type)
@@ -245,7 +258,7 @@ static int partition(Target *t) {
                      s + 1, paired + 1);
         } else {
             mvprintw(16, 3, "Installation splits the region into a 16 MiB ESP and EFS.");
-            mvprintw(17, 3, "Requires 24 MiB and one additional unused MBR slot.");
+            mvprintw(17, 3, "Requires 24 MiB and one additional unused slot.");
         }
         int c = key();
         if (c == 'q')
@@ -291,7 +304,7 @@ static int partition(Target *t) {
         if (c == 'w') {
             memset(t->plan.p, 0, sizeof t->plan.p);
             s = 0;
-            t->plan.p[0] = part(0xda, MIB, t->capacity - MIB);
+            t->plan.p[0] = part(0xda, MIB, t->end - MIB);
             created = 0;
         }
         Part area = t->plan.p[s];
@@ -327,7 +340,9 @@ static int confirm(Target *t) {
     heading("Review final partition table");
     table(t, -1);
     attron(COLOR_PAIR(2) | A_BOLD);
-    mvprintw(12, 3, "WARNING: Replace MBR, active flags and boot sectors 1-48.");
+    mvprintw(12, 3, "%s", t->gpt
+        ? "WARNING: Write protective MBR, primary GPT and backup GPT."
+        : "WARNING: Replace MBR, active flags and boot sectors 1-48.");
     mvprintw(13, 3, "Format slots %d and %d. Their existing data will be lost.", t->esp + 1,
              t->efs + 1);
     attroff(COLOR_PAIR(2) | A_BOLD);
@@ -345,7 +360,7 @@ static int confirm(Target *t) {
 
 static void deploy(Target *t);
 
-void RunInstaller(void) {
+void RunInstaller(int uefi) {
     if (FsSystemDisk() == -2) {
         printf("No verified EFS installation source.\n");
         return;
@@ -367,8 +382,8 @@ void RunInstaller(void) {
     }
     Target t;
     while (selectDisk(&t)) {
-        if (!loadTable(&t)) {
-            notice("Unreadable, too small, GPT, extended or invalid MBR disk.");
+        if (!loadTable(&t, uefi)) {
+            notice("Unreadable, too small, existing GPT, extended or invalid disk.");
             continue;
         }
         if (partition(&t))
@@ -557,24 +572,26 @@ static int prepare(Target *t, Source *src) {
                6) ||
         memcmp(vbr + 446, "EFS1", 4) || vbr[19] != 0 || vbr[20] != 128)
         return 0;
-    // The VBR and MBR share their first stage, with bytes 3..89 reserved
-    // for the FAT BPB. Preserve the target disk signature and other slots.
-    memcpy(t->plan.code, vbr, 432);
-    memset(t->plan.code + 3, 0, 87);
-    memcpy(t->plan.code + 432, "EFI64BL1", 8);
-    t->plan.magic = 0xaa55;
+    if (!t->gpt) {
+        // The VBR and MBR share their first stage, with bytes 3..89 reserved
+        // for the FAT BPB. Preserve the target disk signature and other slots.
+        memcpy(t->plan.code, vbr, 432);
+        memset(t->plan.code + 3, 0, 87);
+        memcpy(t->plan.code + 432, "EFI64BL1", 8);
+        t->plan.magic = 0xaa55;
+    }
     UINT32 hidden = t->plan.p[t->esp].start;
     memcpy(vbr + 28, &hidden, 4);
     memcpy(vbr + 454, &blocks, 4);
 
     // Reject a changed target immediately before the first write.
-    Mbr current;
+    Target current = {.disk = t->disk, .capacity = t->capacity};
     UINT32 capacity;
     char model[41], serial[21];
     return (int)t->disk != FsSystemDisk() && DiskIdentify(t->disk, &capacity, model, serial) &&
            capacity == t->capacity && !strcmp(t->serial, serial) && !strcmp(t->model, model) &&
-           DiskReadSectors(t->disk, 0, 1, &current) &&
-           !memcmp(&current, &t->original, sizeof current);
+           loadTable(&current, t->gpt) && current.gpt == t->gpt &&
+           !memcmp(&current.original, &t->original, sizeof current.original);
 }
 
 static int writeVerified(Target *t, UINT32 start, UINT32 count, const void *buf) {
@@ -617,6 +634,63 @@ static int populate(Efs *fs, Source *src) {
     return 1;
 }
 
+// Partition identifiers need uniqueness even on hardware without RDRAND.
+// Mix the timestamp and disk identity into a SplitMix64 sequence.
+static void guid(UINT8 bytes[16], UINT64 *seed) {
+    for (unsigned i = 0; i < 16; i += 8) {
+        UINT64 x = (*seed += 0x9e3779b97f4a7c15ULL);
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        memcpy(bytes + i, &x, 8);
+    }
+    bytes[7] = (bytes[7] & 15) | 0x40;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+}
+
+static int commitGpt(Target *t) {
+    static GptEntry entries[GPT_COUNT];
+    memset(entries, 0, sizeof entries);
+    UINT32 lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    UINT64 seed = ((UINT64)hi << 32 | lo) ^ t->disk ^ crc32(0, (const Bytef *)t->serial, strlen(t->serial));
+    GptHeader h = {
+        .Signature = GPT_MAGIC, .Revision = 0x10000, .HeaderSize = sizeof(GptHeader),
+        .FirstUsableLba = 2 + GPT_TABLE_SECTORS, .LastUsableLba = t->end - 1,
+        .NumPartitionEntries = GPT_COUNT, .SizeOfPartitionEntry = sizeof(GptEntry)
+    };
+    guid(h.DiskGuid, &seed);
+    for (int i = 0; i < 4; ++i) {
+        Part p = t->plan.p[i];
+        if (!p.type) continue;
+        if ((p.type != 0xef && p.type != 0xea) || p.start < MIB ||
+            p.start >= t->end || !p.count || p.count > t->end - p.start) return 0;
+        GptEntry *e = &entries[i];
+        memcpy(e->TypeGuid, p.type == 0xef ? GptEspType : GptEfsType, 16);
+        guid(e->UniqueGuid, &seed);
+        e->FirstLba = p.start;
+        e->LastLba = p.start + p.count - 1;
+        const char *name = p.type == 0xef ? "EFI System Partition" : "EFI64-DOS EFS";
+        for (unsigned j = 0; name[j]; ++j) e->Name[j] = name[j];
+    }
+    h.PartitionEntriesCrc32 = crc32(0, (const Bytef *)entries, sizeof entries);
+    // Flush each copy before the next. No BIOS stage 2 in the GPT sectors.
+    for (int backup = 1; backup >= 0; --backup) {
+        h.CurrentLba = backup ? t->capacity - 1 : 1;
+        h.BackupLba = backup ? 1 : t->capacity - 1;
+        h.PartitionEntriesLba = backup ? t->end : 2;
+        h.HeaderCrc32 = 0;
+        h.HeaderCrc32 = crc32(0, (const Bytef *)&h, sizeof h);
+        UINT8 sector[512] = {0};
+        memcpy(sector, &h, sizeof h);
+        if (!writeVerified(t, h.PartitionEntriesLba, GPT_TABLE_SECTORS, entries) ||
+            !writeVerified(t, h.CurrentLba, 1, sector) || !DiskFlush(t->disk)) return 0;
+    }
+    Mbr protective = {.magic = 0xaa55};
+    protective.p[0] = (Part){0, {0,2,0}, 0xee, {255,255,255}, 1, t->capacity - 1};
+    return writeVerified(t, 0, 1, &protective) && DiskFlush(t->disk);
+}
+
 static int install(Target *t, Source *src) {
     progress("Formatting EFS and copying system files...");
     EfsDevice dev = {t, t->plan.p[t->efs].count / 8, targetRead, targetWrite, NULL};
@@ -643,6 +717,10 @@ static int install(Target *t, Source *src) {
     for (UINT32 i = 0; i < ESP_SIZE; i += CHUNK)
         if (!writeVerified(t, t->plan.p[t->esp].start + i, CHUNK, src->esp + i * 512))
             return 0;
+    if (t->gpt) {
+        progress("Writing GPT backup, primary table and protective MBR...");
+        return commitGpt(t);
+    }
     progress("Writing BIOS loader and committing the partition table...");
     return writeVerified(t, 1, 48, src->esp + 512) && DiskFlush(t->disk) &&
            writeVerified(t, 0, 1, &t->plan) && DiskFlush(t->disk);

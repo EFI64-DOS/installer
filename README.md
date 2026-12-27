@@ -2,6 +2,24 @@
 
 This component builds into the kernel so the installer can access the disk drivers. The menu and the shell command `install` both start the same PDCursesMod interface. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
 
+## Blank disks
+
+Boot the installation medium in the firmware mode you want to use on the
+installed disk. The installer detects the EFI runtime handoff even on CD.
+The partition planner and final review display the selected table format.
+
+| Boot mode | Layout on a blank disk |
+| --- | --- |
+| UEFI | GPT with a protective MBR, primary and backup tables, a 16 MiB ESP and EFS |
+| Legacy BIOS or CSM | MBR with a BIOS loader, an active 16 MiB ESP and EFS |
+
+Use **W** for the whole disk or **C** followed by **I** for a smaller
+installation region. Both paths reserve the last 33 sectors on GPT media.
+A blank disk has a zeroed first sector or an empty MBR without boot code.
+Existing populated MBR disks keep the MBR planner. The installer refuses
+existing GPT tables and extended partitions. Back up data before confirming.
+Boot an installed GPT disk in UEFI mode.
+
 ## Customize installation media
 
 Edit [INSTALL.LST](INSTALL.LST) or pass a separate profile to CMake. Each line selects one absolute EFS path. Omit a file to leave it on the source medium only. Place a space between the marker and path.
@@ -51,5 +69,4 @@ To update recipes, review the relevant component and upstream HEADs, run
 `python3 installer/tools/lock.py` from the workspace, review the generated
 diff and ensure every revision is public before rebuilding. Set TLS_ROOTS
 to a Mozilla PEM bundle containing both anchors if the Homebrew default
-is unavailable. Treat the media and the pinned code as trusted. Guest
-programs run with kernel privileges.
+is unavailable. Treat the media and the pinned code as trusted. The installer runs in the kernel. Guest TinyCC runs in Ring 3 with a private RAM file interface.

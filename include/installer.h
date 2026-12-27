@@ -1,4 +1,4 @@
 #pragma once
 
 extern int InstallerActive;
-void RunInstaller(void);
+void RunInstaller(int uefi);
