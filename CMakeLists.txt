@@ -19,13 +19,16 @@ prepare_source(MbedTLS Mbed-TLS/mbedtls 0bebf8b8c7f07abe3571ded48a11aa907a1ffb20
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cacert.pem")
     set(TLS_ROOTS "${CMAKE_CURRENT_SOURCE_DIR}/cacert.pem" CACHE FILEPATH "Mozilla CA bundle")
 else()
-    set(TLS_ROOTS "/opt/homebrew/etc/ca-certificates/cert.pem" CACHE FILEPATH "Mozilla CA bundle")
+    set(TLS_ROOTS "/opt/homebrew/opt/ca-certificates/share/ca-certificates/cacert.pem" CACHE FILEPATH "Mozilla CA bundle")
 endif()
-add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/trust.h"
-    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/roots.py" "${TLS_ROOTS}" "${CMAKE_CURRENT_BINARY_DIR}/trust.h"
-    DEPENDS tools/roots.py "${TLS_ROOTS}" VERBATIM)
+set(mozilla "${EFI64DOS_WORKSPACE}/ca-certificates/mozilla")
+set(bundle "${CMAKE_BINARY_DIR}/ca-certificates.crt")
+add_custom_command(OUTPUT "${bundle}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/roots.py" "${mozilla}" "${TLS_ROOTS}" "${bundle}"
+    DEPENDS tools/roots.py "${TLS_ROOTS}" "${mozilla}/certdata2pem.py"
+        "${mozilla}/certdata.txt" "${mozilla}/blacklist.txt" VERBATIM)
 target_include_directories(KERNEL.EXE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-add_custom_target(tls-roots DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/trust.h")
+add_custom_target(tls-roots DEPENDS "${bundle}")
 # Only hashes, PBKDF2 and constant-time primitives for offline kernel operations.
 file(GLOB crypto_sources CONFIGURE_DEPENDS upstream/library/*.c)
 add_library(account_crypto STATIC ${crypto_sources})

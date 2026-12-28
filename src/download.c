@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 /* TLS transport shared by Setup and the userland request API. */
 #include "download.h"
 #include "dev.h"
@@ -125,9 +125,11 @@ static int body(uint8_t *buf, size_t len, size_t *size) {
 
 // Only one exchange runs at a time. Its synchronous child has access to
 // these three bounded streams, never to arbitrary sockets or mounted files.
-enum { TCP_STREAM=40, RANDOM_STREAM, DATA_STREAM };
+enum { TCP_STREAM=40, RANDOM_STREAM, DATA_STREAM, CA_STREAM };
 typedef struct {
     Stream tcp;
+    uint8_t *roots;
+    size_t rootsSize, rootsPos;
     char request[OS_TLS_MAX_REQUEST+1];
     int overflow;
     size_t pending, used, capacity;
@@ -138,11 +140,19 @@ static Exchange *active;
 int TlsOpen(const char *path,int flags,...) {
     if (!strcmp(path,"/ipc/tcp")) return TCP_STREAM;
     if (!strcmp(path,"/ipc/random")) return RANDOM_STREAM;
+    if (!strcmp(path,"/ipc/ca")) return CA_STREAM;
     if (!strcmp(path,"/ipc/data")) return DATA_STREAM;
     return -1;
 }
 _READ_WRITE_RETURN_TYPE TlsRead(int fd,void *buf,size_t n) {
     if (!active || !n) return 0;
+    if (fd==CA_STREAM) {
+        size_t left=active->rootsSize-active->rootsPos;
+        if (n>left) n=left;
+        memcpy(buf,active->roots+active->rootsPos,n);
+        active->rootsPos+=n;
+        return n;
+    }
     if (fd==TCP_STREAM) return receiveBytes(&active->tcp,buf,n);
     if (fd==RANDOM_STREAM && n<=4096) return DevRandom(buf,n);
     if (fd!=DATA_STREAM || n<active->pending) return -1;
@@ -182,9 +192,24 @@ static int transfer(Exchange *x,const char *host,uint16_t port,
     tcp_recv(s->pcb,incoming);
     if (tcp_connect(s->pcb,&addr,port,connected)!=ERR_OK) goto done;
     while (!s->connected) if (!pump(s)) goto done;
+    // Give the isolated filter a fixed, read-only snapshot of the system trust store.
+    FsDirEntry bundle;
+    result=-EACCES;
+    if (!FsFindPath((const CHAR8 *)"C:/etc/ssl/certs/ca-certificates.crt",&bundle) ||
+        bundle.IsDirectory || bundle.uid || (bundle.permissions&0022) ||
+        !bundle.FileSize || bundle.FileSize>512*1024) goto done;
+    x->rootsSize=bundle.FileSize;
+    x->rootsPos=0;
+    x->roots=HeapTryAlloc(x->rootsSize);
+    if (!x->roots) { result=-ENOMEM; goto done; }
+    if (FsReadFile(&bundle,x->roots,x->rootsSize)!=x->rootsSize) {
+        free(x->roots);
+        goto done;
+    }
     active=x;
     int rc=image ? RunTlsFilter(host,path,image,size) : SetupTlsFilter(host);
     active=NULL;
+    free(x->roots);
     FsSerialPrintf("TLS service exit %d bytes %u\n",rc,(unsigned)x->used);
     result=x->overflow ? -EMSGSIZE : rc==9 ? -EACCES : rc ? -EIO : (int)x->used;
 done:

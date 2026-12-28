@@ -21,6 +21,9 @@
 ?+ /bin/DOOM.EXE
 ?+ /bin/QUAKE.EXE
 ?+ /bin/TCC.EXE
+! /etc/ssl/certs/ca-certificates.crt
+! /usr/include/dlfcn.h
+! /usr/include/edos.h
 ! /usr/include/edos_tls.h
 ! /usr/include/edos_syscall.h
 ! /usr/include/efi64dos.h

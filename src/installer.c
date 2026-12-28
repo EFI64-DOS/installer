@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Built into the kernel. The userland API never exposes raw disk writes.
 #include "installer.h"
 #include <strings.h>
@@ -566,7 +566,7 @@ enum { BUSYBOX_COUNT = sizeof busyboxFiles / sizeof *busyboxFiles };
 
 typedef struct {
     UINT8 *esp;
-    File files[40 + BUSYBOX_COUNT + INIT_COUNT];
+    File files[40 + 3 + BUSYBOX_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
 
@@ -797,6 +797,10 @@ static int chooseFiles(Source *src, int features) {
             src->count++;
         } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
         if (features) continue;
+        if (!strcmp(items[i].path,"/bin/TCC.EXE") &&
+            !addFile(src,"/usr/share/SDK-LICENSE.txt")) return 0;
+        if (!strcmp(items[i].path,"/bin/OPENSSL.EXE") &&
+            (!addFile(src,"/usr/lib64/libcrypto.so") || !addFile(src,"/usr/lib64/libssl.so"))) return 0;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
                          (!strcmp(items[i].path, "BusyBox") || !strcmp(items[i].path,"runit")) ? "! " : items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
         if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
@@ -940,7 +944,8 @@ static int prepare(Target *t, Source *src) {
     unsigned sourceSize = wordAt(vbr + 19);
     UINT32 efsOffset;
     memcpy(&efsOffset, vbr + 450, sizeof efsOffset);
-    if ((sourceSize != ESP_SIZE && sourceSize != 6 * MIB) || efsOffset != sourceSize)
+    if ((sourceSize != ESP_SIZE && sourceSize != 6 * MIB && sourceSize != 9 * MIB / 2) ||
+        efsOffset != sourceSize)
         return 0;
     for (unsigned i = CHUNK; i < sourceSize; i += CHUNK) {
         if (!FsReadEsp(i, CHUNK, vbr + i * 512))

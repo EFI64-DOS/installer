@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 /* The installer uses its trusted bootstrap TCC with a private RAM filesystem.
  * No compiler input is written to disk or looked up on a mounted target. */
 #include "packages.h"
@@ -22,7 +22,7 @@ extern void FsSerialPrintf(const char *, ...);
 extern const OsClockApi NativeClock;
 
 typedef struct { const char *repo, *revision, *digest, *paths; } Archive;
-typedef struct { const char *path; int curses; char *defines[5]; Archive parts[2]; } Package;
+typedef struct { const char *path; int curses, freestanding; char *defines[5]; Archive parts[2]; } Package;
 static const Package packages[] = {
 #include "packages.inc"
 };
@@ -48,7 +48,7 @@ typedef struct {
     Input files[MAX_FILES], compiler, provider, header, library, output;
     unsigned count;
     Handle fd[OS_FD_LIMIT];
-    char *args[MAX_FILES + 12];
+    char *args[MAX_FILES + 14];
 } Workspace;
 static Workspace *work;
 
@@ -239,6 +239,7 @@ static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
     char **args = work->args;
     int argc = 0;
     args[argc++] = "TCC.EXE";
+    if (package->freestanding) args[argc++] = "-nostdlib";
     args[argc++] = "-I.";
     args[argc++] = "--stack";
     args[argc++] = "1048576";

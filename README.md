@@ -102,6 +102,10 @@ pinned SHA-256 hashes before compiling in RAM. Download or build failure
 stops preparation before disk writes. Review the final disk selection.
 The installed manifest keeps downloads available. Games require separate data.
 
+Setup always installs `/etc/ssl/certs/ca-certificates.crt`. The build needs the [ca-certificates checkout](https://github.com/EFI64-DOS/system#clone-the-workspace) alongside this repository. Only public certificates present in TLS_ROOTS are installed. Both providers read the file through `/ipc/ca`.
+
+Select `/usr/bin/WGET.EXE` to fetch the [GNU Wget HTTPS subset](https://github.com/EFI64-DOS/wget). Its recipe uses `freestanding: true` to pass `-nostdlib` to guest TinyCC. The port supplies its own entry point and uses TLS IPC. The EFI64-DOS SDK runtime is now MIT-licensed. The required BusyBox applet remains at `/bin/wget.exe`.
+
 ## Add features after installation
 
 Boot the installed disk and run `setup` or `setup.exe` from any directory. BusyBox resolves the EDOS client through PATH. The kernel checks the executable path before opening the feature picker. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
@@ -111,3 +115,7 @@ To update a recipe, review the corresponding checkout and run
 diff and ensure every revision is public before rebuilding. Set TLS_ROOTS
 to a public Mozilla PEM bundle containing both anchors if the Homebrew default
 is unavailable. Treat the media and the pinned code as trusted. The installer runs in the kernel. Guest TinyCC runs in Ring 3 with a private RAM file interface.
+
+## License
+
+Original EFI64-DOS contributions use [GPL-2.0-only OR GPL-3.0-or-later](LICENSE), subject to the exceptions listed there.
