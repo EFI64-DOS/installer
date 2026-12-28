@@ -41,7 +41,11 @@ typedef struct {
     UINT32 capacity;
     char model[41], serial[21];
     Mbr original, plan;
-    int esp, efs, gpt;
+    int esp, efs, gpt, existing, slots;
+    UINT32 first;
+    GptHeader header;
+    GptEntry entries[GPT_COUNT];
+    Part parts[GPT_COUNT], before[GPT_COUNT];
     UINT32 end; // exclusive end of space available for partitions
 } Target;
 
@@ -126,33 +130,76 @@ static int selectDisk(Target *t) {
     }
 }
 
+static int loadGpt(Target *t) {
+    static GptEntry backup[GPT_COUNT];
+    static const UINT8 zero[16];
+    GptHeader other;
+    GptHeader *h = &t->header;
+    if (t->original.magic != 0xaa55 || t->original.p[0].type != 0xee ||
+        t->original.p[0].start != 1 || t->original.p[0].count != t->capacity-1)
+        return 0;
+    for (int i = 1; i < 4; ++i)
+        if (t->original.p[i].type) return 0; // hybrid MBR
+    if (!GptReadCopy(t->disk, t->capacity, 0, h, t->entries) ||
+        !GptReadCopy(t->disk, t->capacity, 1, &other, backup) ||
+        memcmp(backup, t->entries, sizeof backup) || !memcmp(h->DiskGuid, zero, 16) ||
+        memcmp(h->DiskGuid, other.DiskGuid, 16) || h->FirstUsableLba != other.FirstUsableLba ||
+        h->LastUsableLba != other.LastUsableLba) return 0;
+    t->first = h->FirstUsableLba;
+    t->end = h->LastUsableLba + 1;
+    t->slots = GPT_COUNT;
+    t->existing = t->gpt = 1;
+    for (int i = 0; i < GPT_COUNT; ++i) {
+        const GptEntry *e = &t->entries[i];
+        if (!memcmp(e->TypeGuid, zero, 16)) continue;
+        if (!memcmp(e->UniqueGuid, zero, 16) || e->FirstLba < t->first ||
+            e->LastLba >= t->end || e->FirstLba > e->LastLba) return 0;
+        for (int j = 0; j < i; ++j) {
+            const GptEntry *b = &t->entries[j];
+            if (!t->parts[j].type) continue;
+            if (!memcmp(b->UniqueGuid, e->UniqueGuid, 16) ||
+                (e->FirstLba <= b->LastLba && b->FirstLba <= e->LastLba)) return 0;
+        }
+        t->parts[i].type = !memcmp(e->TypeGuid,GptEspType,16) ? 0xef :
+                           !memcmp(e->TypeGuid,GptEfsType,16) ? 0xea : 1;
+        t->parts[i].start = e->FirstLba;
+        t->parts[i].count = e->LastLba-e->FirstLba+1;
+    }
+    return 1;
+}
+
 static int loadTable(Target *t, int uefi) {
     UINT8 sector[512];
+    memset(t->parts, 0, sizeof t->parts);
+    t->existing = 0;
     if (t->capacity < MIB + MIN_SIZE || !DiskReadSectors(t->disk, 0, 1, &t->original) ||
-        !DiskReadSectors(t->disk, 1, 1, sector) || !memcmp(sector, "EFI PART", 8) ||
-        !DiskReadSectors(t->disk, t->capacity - 1, 1, sector) || !memcmp(sector, "EFI PART", 8))
+        !DiskReadSectors(t->disk, 1, 1, sector)) return 0;
+    if (!memcmp(sector, "EFI PART", 8)) return loadGpt(t);
+    if (!DiskReadSectors(t->disk, t->capacity-1, 1, sector) || !memcmp(sector, "EFI PART", 8))
         return 0;
     t->plan = t->original;
-    // Never convert a populated MBR or overwrite an unrecognized boot sector.
     static const Mbr empty;
     int blank = !memcmp(&t->original, &empty, sizeof empty) ||
                 (t->original.magic == 0xaa55 &&
                  !memcmp(t->original.p, empty.p, sizeof empty.p) &&
                  !memcmp(t->original.code, empty.code, sizeof empty.code));
     t->gpt = blank && uefi;
+    t->slots = t->gpt ? GPT_COUNT : 4;
+    t->first = t->gpt ? 2+GPT_TABLE_SECTORS : 49;
     t->end = t->capacity - (t->gpt ? GPT_TAIL : 0);
     if (t->end < MIB + MIN_SIZE) return 0;
     if (blank) return 1;
     if (t->original.magic != 0xaa55) return 0;
+    memcpy(t->parts,t->original.p,sizeof t->original.p);
     for (int i = 0; i < 4; ++i) {
-        Part a = t->plan.p[i];
+        Part a = t->parts[i];
         if (!a.type)
             continue;
         if (a.type == 0xee || a.type == 5 || a.type == 0x0f || a.type == 0x85 || a.start < 49 ||
             a.start >= t->capacity || !a.count || a.count > t->capacity - a.start)
             return 0;
         for (int j = 0; j < i; ++j) {
-            Part b = t->plan.p[j];
+            Part b = t->parts[j];
             if (b.type && a.start < b.start + b.count && b.start < a.start + a.count)
                 return 0;
         }
@@ -169,16 +216,25 @@ static void table(Target *t, int selected) {
              t->serial);
     mvprintw(5, 3, "%s", t->gpt ? "GPT  /  UEFI boot" : "MBR  /  BIOS and UEFI boot");
     mvprintw(6, 3, "Slot     Type          Start LBA       Sectors        MiB");
-    for (int i = 0; i < 4; ++i) {
-        Part a = t->plan.p[i];
+    int first = (selected < 0 ? t->esp : selected) / 4 * 4;
+    for (int i = first; i < first+4; ++i) {
+        Part a = t->parts[i];
         if (i == selected)
             attron(A_REVERSE);
-        mvprintw(7 + i, 3, " %d       ", i + 1);
+        mvprintw(7 + i-first, 3, " %-8d", i + 1);
         if (!a.type)
             printw("Unused");
         else {
             const char *name = a.type == 0xef ? "ESP" : a.type == 0xea ? "EFS" :
                                a.type == 0xda ? "Area" : "";
+            char label[12] = {0};
+            if (t->gpt && a.type == 1) {
+                for (int n=0; n<11 && t->entries[i].Name[n]; ++n) {
+                    UINT16 ch = t->entries[i].Name[n];
+                    label[n] = ch >= 32 && ch < 127 ? ch : '?';
+                }
+                name = label[0] ? label : "Other";
+            }
             if (t->gpt)
                 printw("%-11s", name);
             else
@@ -194,17 +250,17 @@ static void table(Target *t, int selected) {
 // committed after splitting it into the boot and system partitions.
 static Part gap(Target *t) {
     Part best = {0};
-    for (int i = -1; i < 4; ++i) {
-        UINT64 start = MIB;
+    for (int i = -1; i < t->slots; ++i) {
+        UINT64 start = ((UINT64)t->first + MIB-1) / MIB * MIB;
         if (i >= 0) {
-            Part a = t->plan.p[i];
+            Part a = t->parts[i];
             if (!a.type)
                 continue;
             start = ((UINT64)a.start + a.count + MIB - 1) / MIB * MIB;
         }
         UINT32 end = t->end;
-        for (int j = 0; j < 4; ++j) {
-            Part a = t->plan.p[j];
+        for (int j = 0; j < t->slots; ++j) {
+            Part a = t->parts[j];
             if (!a.type)
                 continue;
             if (a.start <= start && start < a.start + a.count)
@@ -221,18 +277,17 @@ static Part gap(Target *t) {
 // Reinstall in place only for an unambiguous EFI64-DOS pair. A generic
 // ESP may belong to another OS and must never be selected implicitly.
 static int pairedEsp(Target *t, int selected) {
-    Part e = t->plan.p[selected];
+    Part e = t->parts[selected];
     if (e.type != 0xea || e.count < 8 * MIB || e.count % 8 ||
-        memcmp(t->original.code + 432, "EFI64BL1", 8))
+        (!t->existing && memcmp(t->original.code + 432, "EFI64BL1", 8)))
         return -1;
     int found = -1;
-    for (int i = 0; i < 4; ++i) {
-        Part a = t->plan.p[i];
+    for (int i = 0; i < t->slots; ++i) {
+        Part a = t->parts[i];
         if (i == selected)
             continue;
-        if (a.type == 0xea)
-            return -1;
-        if (a.type != 0xef)
+        if (!t->gpt && a.type == 0xea) return -1;
+        if (a.type != 0xef || (t->gpt && a.start + a.count != e.start))
             continue;
         UINT8 sector[512];
         if (found >= 0 || a.count != ESP_SIZE || a.start + a.count != e.start ||
@@ -250,7 +305,8 @@ static int partition(Target *t) {
         heading("Plan partitions    /    No changes written");
         table(t, s);
         mvprintw(12, 3, "J/K select slot    D delete slot    C create in largest gap");
-        mvprintw(13, 3, "I install inside selected region    W use entire disk");
+        mvprintw(13, 3, "%s", t->existing ? "I install inside selected region    N/P next/previous page"
+                                        : "I install inside selected region    W use entire disk");
         mvprintw(14, 3, "Q discard and return to disks");
         int paired = pairedEsp(t, s);
         if (paired >= 0) {
@@ -264,17 +320,19 @@ static int partition(Target *t) {
         if (c == 'q')
             return 0;
         if (c == 'j' || c == KEY_DOWN)
-            s = (s + 1) % 4;
+            s = (s + 1) % t->slots;
         if (c == 'k' || c == KEY_UP)
-            s = (s + 3) % 4;
+            s = (s + t->slots - 1) % t->slots;
+        if (c == 'n') s = (s + 4) % t->slots;
+        if (c == 'p') s = (s + t->slots - 4) % t->slots;
         if (c == 'd') {
-            memset(t->plan.p + s, 0, sizeof(Part));
+            memset(t->parts + s, 0, sizeof(Part));
             if (created == s)
                 created = -1;
         }
         if (c == 'c') {
             Part area = gap(t);
-            if (created >= 0 || t->plan.p[s].type || area.count < MIN_SIZE) {
+            if (created >= 0 || t->parts[s].type || area.count < MIN_SIZE) {
                 notice("Select a free slot and leave a gap of at least 24 MiB.");
                 continue;
             }
@@ -289,69 +347,83 @@ static int partition(Target *t) {
                 continue;
             }
             area.count = n * MIB;
-            t->plan.p[s] = area;
+            t->parts[s] = area;
             created = s;
         }
+        if (c == 'w' && t->existing) continue;
         if (c != 'w' && c != 'i')
             continue;
         if (c == 'i' && paired >= 0 && created < 0) {
-            for (int i = 0; i < 4; ++i)
-                t->plan.p[i].active = i == paired ? 0x80 : 0;
+            for (int i = 0; i < t->slots; ++i)
+                t->parts[i].active = i == paired ? 0x80 : 0;
             t->esp = paired;
             t->efs = s;
             return 1;
         }
         if (c == 'w') {
-            memset(t->plan.p, 0, sizeof t->plan.p);
+            memset(t->parts, 0, sizeof t->parts);
             s = 0;
-            t->plan.p[0] = part(0xda, MIB, t->end - MIB);
+            t->parts[0] = part(0xda, MIB, t->end - MIB);
             created = 0;
         }
-        Part area = t->plan.p[s];
+        Part area = t->parts[s];
+        if (t->existing && area.type == 0xef) {
+            notice("Delete the ESP slot explicitly before reusing its space.");
+            continue;
+        }
         if (!area.type || area.count < MIN_SIZE || (created >= 0 && created != s)) {
             notice("Select the new area or an existing region of at least 24 MiB.");
             continue;
         }
         int other = -1, conflict = 0;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < t->slots; ++i) {
             if (i == s)
                 continue;
-            Part a = t->plan.p[i];
+            Part a = t->parts[i];
             if (!a.type && other < 0)
                 other = i;
-            if (a.type == 0xef || a.type == 0xea)
+            if (!t->gpt && (a.type == 0xef || a.type == 0xea))
                 conflict = 1;
         }
         if (conflict || other < 0) {
-            notice("Requires a free slot and no other ESP or EFS on the target.");
+            notice(t->gpt ? "A free GPT slot is required." : "Requires a free slot and no other ESP or EFS on the target.");
             continue;
         }
-        for (int i = 0; i < 4; ++i)
-            t->plan.p[i].active = 0;
+        for (int i = 0; i < t->slots; ++i)
+            t->parts[i].active = 0;
         t->esp = s;
         t->efs = other;
-        t->plan.p[s] = part(0xef, area.start, ESP_SIZE);
-        t->plan.p[other] = part(0xea, area.start + ESP_SIZE, (area.count - ESP_SIZE) & ~7u);
+        t->parts[s] = part(0xef, area.start, ESP_SIZE);
+        t->parts[other] = part(0xea, area.start + ESP_SIZE, (area.count - ESP_SIZE) & ~7u);
         return 1;
     }
 }
 
 static int confirm(Target *t) {
-    heading("Review final partition table");
-    table(t, -1);
-    attron(COLOR_PAIR(2) | A_BOLD);
-    mvprintw(12, 3, "%s", t->gpt
-        ? "WARNING: Write protective MBR, primary GPT and backup GPT."
-        : "WARNING: Replace MBR, active flags and boot sectors 1-48.");
-    mvprintw(13, 3, "Format slots %d and %d. Their existing data will be lost.", t->esp + 1,
-             t->efs + 1);
-    attroff(COLOR_PAIR(2) | A_BOLD);
-    for (int i = 0; i < 4; ++i) {
-        Part old = t->original.p[i], next = t->plan.p[i];
-        if (t->original.magic == 0xaa55 && old.type && (i == t->esp || i == t->efs || !next.type))
-            mvprintw(14 + i, 3, "Remove old slot %d  type %02X  LBA %u  sectors %u", i + 1,
-                     old.type, old.start, old.count);
-    }
+    int next = 0;
+    do {
+        heading("Review final partition table");
+        table(t, -1);
+        attron(COLOR_PAIR(2) | A_BOLD);
+        mvprintw(12, 3, "%s", t->existing ? "WARNING: Update both GPT copies. Unlisted partitions stay intact."
+            : t->gpt ? "WARNING: Write protective MBR, primary GPT and backup GPT."
+                     : "WARNING: Replace MBR, active flags and boot sectors 1-48.");
+        mvprintw(13, 3, "Format ESP #%d (LBA %u) and EFS #%d (LBA %u).",
+                 t->esp+1, t->parts[t->esp].start, t->efs+1, t->parts[t->efs].start);
+        attroff(COLOR_PAIR(2) | A_BOLD);
+        int row = 14;
+        for (; next < t->slots; ++next) {
+            Part old = t->before[next];
+            if (!old.type || (next != t->esp && next != t->efs && t->parts[next].type)) continue;
+            if (row == 19) break;
+            mvprintw(row++, 3, "Remove old slot %d  LBA %u  sectors %u", next+1, old.start, old.count);
+        }
+        if (next < t->slots) {
+            mvprintw(20, 3, "Enter reviews more removals. Any other key cancels.");
+            int c = key();
+            if (c != '\n' && c != KEY_ENTER) return 0;
+        }
+    } while (next < t->slots);
     char label[80], expected[24], typed[24];
     snprintf(expected, sizeof expected, "install %u", t->disk);
     snprintf(label, sizeof label, "Type '%s' and Enter to write, Q cancels: ", expected);
@@ -380,12 +452,13 @@ void RunInstaller(int uefi) {
         init_pair(1, COLOR_CYAN, COLOR_BLACK);
         init_pair(2, COLOR_RED, COLOR_BLACK);
     }
-    Target t;
+    static Target t;
     while (selectDisk(&t)) {
         if (!loadTable(&t, uefi)) {
-            notice("Unreadable, too small, existing GPT, extended or invalid disk.");
+            notice("Unreadable, too small, unsupported or inconsistent table.");
             continue;
         }
+        memcpy(t.before,t.parts,sizeof t.parts);
         if (partition(&t))
             deploy(&t);
     }
@@ -550,7 +623,7 @@ static int chooseFiles(Source *src) {
 static int prepare(Target *t, Source *src) {
     if (src->count < 2 || src->files[1].size < 112 || memcmp(src->files[1].bytes, "MZ", 2))
         return 0;
-    UINT64 blocks = t->plan.p[t->efs].count / 8;
+    UINT64 blocks = t->parts[t->efs].count / 8;
     UINT64 needed = 1 + (blocks + 32767) / 32768 + 256 + 32;
     for (unsigned i = 0; i < src->count; ++i)
         needed += (src->files[i].size + 4095) / 4096;
@@ -579,19 +652,25 @@ static int prepare(Target *t, Source *src) {
         memset(t->plan.code + 3, 0, 87);
         memcpy(t->plan.code + 432, "EFI64BL1", 8);
         t->plan.magic = 0xaa55;
+        memcpy(t->plan.p,t->parts,sizeof t->plan.p);
     }
-    UINT32 hidden = t->plan.p[t->esp].start;
+    UINT32 hidden = t->parts[t->esp].start;
     memcpy(vbr + 28, &hidden, 4);
     memcpy(vbr + 454, &blocks, 4);
 
     // Reject a changed target immediately before the first write.
-    Target current = {.disk = t->disk, .capacity = t->capacity};
+    static Target current;
+    current.disk = t->disk;
+    current.capacity = t->capacity;
     UINT32 capacity;
     char model[41], serial[21];
     return (int)t->disk != FsSystemDisk() && DiskIdentify(t->disk, &capacity, model, serial) &&
            capacity == t->capacity && !strcmp(t->serial, serial) && !strcmp(t->model, model) &&
            loadTable(&current, t->gpt) && current.gpt == t->gpt &&
-           !memcmp(&current.original, &t->original, sizeof current.original);
+           !memcmp(&current.original, &t->original, sizeof current.original) &&
+           current.existing == t->existing && (!t->existing ||
+           (!memcmp(&current.header,&t->header,sizeof t->header) &&
+            !memcmp(current.entries,t->entries,sizeof t->entries)));
 }
 
 static int writeVerified(Target *t, UINT32 start, UINT32 count, const void *buf) {
@@ -605,13 +684,13 @@ static int writeVerified(Target *t, UINT32 start, UINT32 count, const void *buf)
 
 static int targetRead(void *ctx, uint64_t b, void *data) {
     Target *t = ctx;
-    Part p = t->plan.p[t->efs];
+    Part p = t->parts[t->efs];
     return b >= p.count / 8 || !DiskReadSectors(t->disk, p.start + b * 8, 8, data);
 }
 
 static int targetWrite(void *ctx, uint64_t b, const void *data) {
     Target *t = ctx;
-    Part p = t->plan.p[t->efs];
+    Part p = t->parts[t->efs];
     return b >= p.count / 8 || !writeVerified(t, p.start + b * 8, 8, data);
 }
 
@@ -650,7 +729,8 @@ static void guid(UINT8 bytes[16], UINT64 *seed) {
 
 static int commitGpt(Target *t) {
     static GptEntry entries[GPT_COUNT];
-    memset(entries, 0, sizeof entries);
+    if (t->existing) memcpy(entries,t->entries,sizeof entries);
+    else memset(entries,0,sizeof entries);
     UINT32 lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     UINT64 seed = ((UINT64)hi << 32 | lo) ^ t->disk ^ crc32(0, (const Bytef *)t->serial, strlen(t->serial));
@@ -659,13 +739,20 @@ static int commitGpt(Target *t) {
         .FirstUsableLba = 2 + GPT_TABLE_SECTORS, .LastUsableLba = t->end - 1,
         .NumPartitionEntries = GPT_COUNT, .SizeOfPartitionEntry = sizeof(GptEntry)
     };
-    guid(h.DiskGuid, &seed);
-    for (int i = 0; i < 4; ++i) {
-        Part p = t->plan.p[i];
-        if (!p.type) continue;
-        if ((p.type != 0xef && p.type != 0xea) || p.start < MIB ||
+    if (t->existing) h = t->header;
+    else guid(h.DiskGuid, &seed);
+    for (int i = 0; i < t->slots; ++i) {
+        Part p = t->parts[i];
+        if (i != t->esp && i != t->efs) {
+            if (t->before[i].type && !p.type) memset(&entries[i],0,sizeof entries[i]);
+            continue;
+        }
+        if ((p.type != 0xef && p.type != 0xea) || p.start < t->first ||
             p.start >= t->end || !p.count || p.count > t->end - p.start) return 0;
         GptEntry *e = &entries[i];
+        if (t->existing && t->before[i].type == p.type && t->before[i].start == p.start &&
+            t->before[i].count == p.count) continue;
+        memset(e,0,sizeof *e);
         memcpy(e->TypeGuid, p.type == 0xef ? GptEspType : GptEfsType, 16);
         guid(e->UniqueGuid, &seed);
         e->FirstLba = p.start;
@@ -678,7 +765,7 @@ static int commitGpt(Target *t) {
     for (int backup = 1; backup >= 0; --backup) {
         h.CurrentLba = backup ? t->capacity - 1 : 1;
         h.BackupLba = backup ? 1 : t->capacity - 1;
-        h.PartitionEntriesLba = backup ? t->end : 2;
+        h.PartitionEntriesLba = backup ? t->capacity-GPT_TAIL : 2;
         h.HeaderCrc32 = 0;
         h.HeaderCrc32 = crc32(0, (const Bytef *)&h, sizeof h);
         UINT8 sector[512] = {0};
@@ -686,6 +773,7 @@ static int commitGpt(Target *t) {
         if (!writeVerified(t, h.PartitionEntriesLba, GPT_TABLE_SECTORS, entries) ||
             !writeVerified(t, h.CurrentLba, 1, sector) || !DiskFlush(t->disk)) return 0;
     }
+    if (t->existing) return 1;
     Mbr protective = {.magic = 0xaa55};
     protective.p[0] = (Part){0, {0,2,0}, 0xee, {255,255,255}, 1, t->capacity - 1};
     return writeVerified(t, 0, 1, &protective) && DiskFlush(t->disk);
@@ -693,7 +781,7 @@ static int commitGpt(Target *t) {
 
 static int install(Target *t, Source *src) {
     progress("Formatting EFS and copying system files...");
-    EfsDevice dev = {t, t->plan.p[t->efs].count / 8, targetRead, targetWrite, NULL};
+    EfsDevice dev = {t, t->parts[t->efs].count / 8, targetRead, targetWrite, NULL};
     EfsSuperblock sb;
     if (efs_format(&dev, 4096) || targetRead(t, 0, &sb))
         return 0;
@@ -715,10 +803,10 @@ static int install(Target *t, Source *src) {
 
     progress("Writing and verifying the FAT16 EFI system partition...");
     for (UINT32 i = 0; i < ESP_SIZE; i += CHUNK)
-        if (!writeVerified(t, t->plan.p[t->esp].start + i, CHUNK, src->esp + i * 512))
+        if (!writeVerified(t, t->parts[t->esp].start + i, CHUNK, src->esp + i * 512))
             return 0;
     if (t->gpt) {
-        progress("Writing GPT backup, primary table and protective MBR...");
+        progress("Writing and verifying backup and primary GPT...");
         return commitGpt(t);
     }
     progress("Writing BIOS loader and committing the partition table...");

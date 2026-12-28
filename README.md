@@ -16,9 +16,29 @@ The partition planner and final review display the selected table format.
 Use **W** for the whole disk or **C** followed by **I** for a smaller
 installation region. Both paths reserve the last 33 sectors on GPT media.
 A blank disk has a zeroed first sector or an empty MBR without boot code.
-Existing populated MBR disks keep the MBR planner. The installer refuses
-existing GPT tables and extended partitions. Back up data before confirming.
-Boot an installed GPT disk in UEFI mode.
+Existing populated MBR disks keep the primary partition planner. Extended
+partitions are unsupported.
+
+## Existing GPT disks
+
+Back up the disk first. Boot the installed system in UEFI mode. The installer
+accepts 512-byte logical sectors, a protective MBR and two matching GPT copies
+with 128 entries of 128 bytes each. The tables must start at LBA 2 and 33
+sectors from the end. Hybrid MBRs, bad checksums and overlaps stop installation.
+
+1. Use **J/K** or the arrow keys to select a slot. **N/P** moves four slots.
+2. For free space, select an unused slot and press **C**. Enter the size in
+   MiB for one installation region in the largest aligned gap. **D** removes
+   a slot from the plan and makes its space available for reuse.
+3. Press **I** on the new region or an existing partition you can erase.
+   This replaces its contents with a dedicated 16 MiB ESP and an EFS volume.
+   Allow at least 24 MiB and one additional free slot. Selecting a recognized
+   EFI64-DOS EFS pair reformats both volumes. Other ESPs are left alone unless
+   explicitly deleted. Whole-disk replacement is disabled on existing GPT.
+4. Review the disk, slot numbers, LBAs and removals. **Q** discards the plan.
+   Edits take effect only when you confirm installation. The installer checks
+   the original table again before writing and updates the backup GPT first.
+   Keep power connected throughout the install.
 
 ## Customize installation media
 
