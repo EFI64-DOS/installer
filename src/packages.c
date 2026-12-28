@@ -257,7 +257,7 @@ int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progr
         work = malloc(sizeof(*work));
         if (!work) return 0;
         work->compiler.bytes = work->header.bytes = work->library.bytes = NULL;
-        if (!media(&work->compiler, "C:/TCC.EXE")) return 0;
+        if (!media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
     }
     if (package->curses && (!media(&work->header,"C:/curses.h") ||
                              !media(&work->library,"C:/libpdcurses.a"))) return 0;

@@ -20,7 +20,7 @@ medium and pressing **R** to restart.
 
 ## System directories
 
-Every fresh installation creates `/tmp`, `/usr/bin`, `/usr/include` and `/bin` on EFS. The image builder always includes the kernel, the required BusyBox group and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. Omit these system entries from custom profiles. Existing installations need the matching kernel and shell before booting this version.
+Every fresh installation creates `/tmp`, `/usr/bin`, `/usr/include` and `/bin` on EFS. The image builder always includes the kernel, the required BusyBox group and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel and shell before booting this version.
 
 ## Blank disks
 
@@ -67,13 +67,13 @@ Edit [INSTALL.LST](INSTALL.LST) or pass a separate profile to CMake. Each line s
 | Entry | Result |
 | --- | --- |
 | `! /AUTOEXEC.BAT` | Required on every installation |
-| `+ /TCC.EXE` | Selected by default |
+| `+ /bin/TCC.EXE` | Selected by default |
 | `- /DEMO.C` | Offered but initially unchecked |
-| `?+ /DOOM.EXE` | Selected when present on the source medium |
+| `?+ /bin/DOOM.EXE` | Selected when present on the source medium |
 
 A leading `?` allows the image builder to skip a missing input. All other missing files fail the build. Use `#` for comment lines. The builder inserts the kernel from `blcfg.plist` first. It also creates the on-disk `/INSTALL.LST`. Leave both entries out of the source profile.
 
-For example, from the configured workspace, include your own program by adding `+ /TOOLS.EXE` to your profile and building with
+For example, from the configured workspace, include your own program by adding `+ /bin/TOOLS.EXE` to your profile and building with
 
 ```sh
 cmake -S system -B cmake-build-debug \

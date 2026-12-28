@@ -2,11 +2,11 @@
 # ? permits the build to omit a file absent from this media configuration.
 ?+ /AUTOEXEC.BAT
 + /classpath.jar
-?+ /HELLO.EXE
-?+ /SKETCH.EXE
-?+ /CURSES.EXE
-?+ /DOOM.EXE
-?+ /QUAKE.EXE
-?+ /TCC.EXE
+?+ /bin/HELLO.EXE
+?+ /bin/SKETCH.EXE
+?+ /bin/CURSES.EXE
+?+ /bin/DOOM.EXE
+?+ /bin/QUAKE.EXE
+?+ /bin/TCC.EXE
 ?+ /DEMO.C
-?+ /NANO.EXE
+?+ /bin/NANO.EXE
