@@ -22,7 +22,7 @@ extern int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *);
 extern const OsClockApi NativeClock;
 
 typedef struct { const char *repo, *revision, *digest, *paths; } Archive;
-typedef struct { const char *path; int curses; Archive parts[2]; } Package;
+typedef struct { const char *path; int curses; char *defines[5]; Archive parts[2]; } Package;
 static const Package packages[] = {
 #include "packages.inc"
 };
@@ -216,10 +216,8 @@ static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
     args[argc++] = "-I.";
     args[argc++] = "--stack";
     args[argc++] = "1048576";
-    if (!strcmp(package->path,"/NANO.EXE")) {
-        args[argc++] = "-DHAVE_CONFIG_H=1";
-        args[argc++] = "-D_DEFAULT_SOURCE=1";
-    }
+    for (unsigned i = 0; package->defines[i]; ++i)
+        args[argc++] = package->defines[i];
     for (unsigned i = 0; i < work->count; i++) {
         char *name = work->files[i].name;
         const char *ext = strrchr(name, '.');

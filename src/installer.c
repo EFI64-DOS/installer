@@ -10,6 +10,7 @@
 #include "os_api.h"
 #include "keyboard.h"
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <curses.h>
@@ -49,12 +50,61 @@ typedef struct {
     UINT32 end; // exclusive end of space available for partitions
 } Target;
 
-static void heading(const char *title) {
+// Text-mode setup uses only the ANSI backend's fixed VGA palette. Keep all
+// dialog coordinates relative so the same layout fits 80x25 and larger modes.
+enum { DESKTOP = 1, PANEL, TITLE, FOCUS, WARNING, SHADOW, FIELD, ACCENT };
+enum { BOX = 76, INNER = BOX - 4 };
+static int left, top, inputRow;
+
+static void paint(int color) {
+    attrset(COLOR_PAIR(color) | ((color == DESKTOP || color == FOCUS || color == ACCENT) ? A_BOLD : 0));
+}
+
+static void strip(int y, int x, int width, int color) {
+    paint(color);
+    mvhline(y, x, ' ', width);
+}
+
+static void footer(const char *keys) {
+    strip(LINES - 1, 0, COLS, PANEL);
+    mvaddnstr(LINES - 1, 2, keys, COLS - 4);
+}
+
+static void dialogLine(int row, int color, const char *fmt, ...) {
+    char text[INNER + 1];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof text, fmt, args);
+    va_end(args);
+    strip(top + row, left + 2, INNER, color);
+    mvaddnstr(top + row, left + 2, text, INNER);
+}
+
+static void page(int step, const char *title, int height, const char *keys) {
     erase();
-    attron(COLOR_PAIR(1) | A_BOLD);
-    mvprintw(1, 3, "EFI64-DOS    /    %s", title);
-    attroff(COLOR_PAIR(1) | A_BOLD);
-    mvhline(2, 3, '-', COLS - 6);
+    left = (COLS - BOX) / 2;
+    top = (LINES - height) / 2;
+    inputRow = height - 2;
+    paint(DESKTOP);
+    mvaddstr(0, 2, "EFI64-DOS Setup");
+    if (step) mvprintw(0, COLS - 14, "Step %d of 5", step);
+    mvhline(1, 2, '=', COLS - 4);
+
+    if (step && LINES >= 33) {
+        int y = (LINES - 19) / 2 - 4;
+        static const char *steps[] = {"Disk", "Partitions", "Files", "Review", "Install"};
+        for (int i = 0; i < 5; ++i) {
+            int x = left + 15*i;
+            paint(i+1 == step ? ACCENT : DESKTOP);
+            mvprintw(y, x + (15 - (int)strlen(steps[i]))/2, "%s", steps[i]);
+            if (i+1 == step) mvhline(y+1, x+2, '-', 11);
+        }
+    }
+    for (int r = 0; r <= height; ++r) strip(top+r, left+2, BOX, SHADOW);
+    for (int r = -1; r < height; ++r) strip(top+r, left, BOX, PANEL);
+    strip(top, left+1, BOX-2, FOCUS);
+    mvaddstr(top, left + (BOX - (int)strlen(title))/2, title);
+    footer(keys);
 }
 
 static int key(void) {
@@ -64,8 +114,9 @@ static int key(void) {
 }
 
 static void notice(const char *text) {
-    mvprintw(20, 3, "%s", text);
-    mvprintw(22, 3, "Press any key to continue.");
+    strip(LINES-3, 1, COLS-2, WARNING);
+    mvaddnstr(LINES-3, 2, text, COLS-4);
+    footer("Press any key to continue");
     key();
 }
 
@@ -73,9 +124,8 @@ static int prompt(const char *label, char *buf, unsigned limit) {
     unsigned n = 0;
     for (;;) {
         buf[n] = 0;
-        move(20, 3);
-        clrtoeol();
-        printw("%s%s_", label, buf);
+        dialogLine(inputRow, FIELD, " %s%s_", label, buf);
+        footer("ENTER = Accept     BACKSPACE = Erase     Q = Cancel");
         int c = key();
         if (c == '\n' || c == '\r' || c == KEY_ENTER)
             return n != 0;
@@ -92,27 +142,30 @@ static int prompt(const char *label, char *buf, unsigned limit) {
 static int selectDisk(Target *t) {
     unsigned selected = 0;
     for (;;) {
-        heading("Choose a physical disk");
-        mvprintw(4, 3, "J/K or arrows move    Enter selects    Q exits");
-        unsigned first = selected / 12 * 12;
-        for (unsigned d = first; d < DiskCount() && d < first + 12; ++d) {
+        unsigned count = DiskCount();
+        unsigned first = selected / 9 * 9;
+        unsigned rows = count - first > 9 ? 9 : count - first;
+        if (rows < 4) rows = 4;
+        page(1, "Welcome to EFI64-DOS Setup", 10 + rows,
+             "UP/DOWN or J/K = Move     ENTER = Select disk     Q = Exit Setup");
+        dialogLine(2, PANEL, "Setup will install EFI64-DOS on a hard disk in your computer.");
+        dialogLine(3, PANEL, "Choose a disk below. You can review its partitions on the next screen.");
+        dialogLine(5, TITLE, " Disk         Size       Model                         Serial number");
+        for (unsigned i = 0; i < rows; ++i) strip(top+6+i, left+2, INNER, FIELD);
+        for (unsigned d = first; d < count && d < first + rows; ++d) {
             UINT32 sectors;
             char model[41], serial[21];
-            if (d == selected)
-                attron(A_REVERSE);
-            move(6 + d - first, 3);
-            printw("Disk %u   ", d);
+            int color = d == selected ? FOCUS : FIELD;
+            int row = 6 + d - first;
             if ((int)d == FsSystemDisk())
-                printw("Running system - protected");
+                dialogLine(row, color, " %-5u    Running system (protected)", d);
             else if (!DiskIdentify(d, &sectors, model, serial))
-                printw("Unsupported disk geometry");
+                dialogLine(row, color, " %-5u    Unsupported disk geometry", d);
             else
-                printw("%8u MiB    %-28.28s  %.20s", sectors / MIB, model, serial);
-            if (d == selected)
-                attroff(A_REVERSE);
+                dialogLine(row, color, " %-5u %8u MiB    %-28.28s  %.20s", d, sectors / MIB, model, serial);
         }
-        if (!DiskCount())
-            mvprintw(6, 3, "No writable disks detected.");
+        if (!count) dialogLine(6, WARNING, " No disks detected. Connect an IDE or AHCI drive and restart Setup.");
+        dialogLine(7+rows, TITLE, "Setup will ask for confirmation before writing to the disk.");
         int c = key();
         if (c == 'q')
             return 0;
@@ -212,18 +265,16 @@ static Part part(UINT8 type, UINT32 start, UINT32 count) {
 }
 
 static void table(Target *t, int selected) {
-    mvprintw(4, 3, "Disk %u    %u MiB    %.28s    %.20s", t->disk, t->capacity / MIB, t->model,
-             t->serial);
-    mvprintw(5, 3, "%s", t->gpt ? "GPT  /  UEFI boot" : "MBR  /  BIOS and UEFI boot");
-    mvprintw(6, 3, "Slot     Type          Start LBA       Sectors        MiB");
     int first = (selected < 0 ? t->esp : selected) / 4 * 4;
+    dialogLine(2, PANEL, "Disk %u    %u MiB    %.28s    %.20s", t->disk, t->capacity / MIB, t->model, t->serial);
+    dialogLine(3, TITLE, "%-45s  Slots %d-%d of %d",
+         t->gpt ? "GPT  /  UEFI boot" : "MBR  /  BIOS and UEFI boot", first+1, first+4, t->slots);
+    dialogLine(5, TITLE, " Slot     Type          Start LBA       Sectors        MiB");
     for (int i = first; i < first+4; ++i) {
         Part a = t->parts[i];
-        if (i == selected)
-            attron(A_REVERSE);
-        mvprintw(7 + i-first, 3, " %-8d", i + 1);
+        int color = i == selected ? FOCUS : FIELD;
         if (!a.type)
-            printw("Unused");
+            dialogLine(6+i-first, color, " %-8dUnused", i+1);
         else {
             const char *name = a.type == 0xef ? "ESP" : a.type == 0xea ? "EFS" :
                                a.type == 0xda ? "Area" : "";
@@ -235,14 +286,11 @@ static void table(Target *t, int selected) {
                 }
                 name = label[0] ? label : "Other";
             }
-            if (t->gpt)
-                printw("%-11s", name);
-            else
-                printw("%02X %-8s", a.type, name);
-            printw(" %11u   %11u   %8u", a.start, a.count, a.count / MIB);
+            char type[16];
+            if (t->gpt) snprintf(type, sizeof type, "%s", name);
+            else snprintf(type, sizeof type, "%02X %-8s", a.type, name);
+            dialogLine(6+i-first, color, " %-8d%-11s %11u   %11u   %8u", i+1, type, a.start, a.count, a.count/MIB);
         }
-        if (i == selected)
-            attroff(A_REVERSE);
     }
 }
 
@@ -302,19 +350,19 @@ static int pairedEsp(Target *t, int selected) {
 static int partition(Target *t) {
     int s = 0, created = -1;
     for (;;) {
-        heading("Plan partitions    /    No changes written");
+        page(2, "Partition Setup", 19,
+             "UP/DOWN or J/K = Move     I = Use selected region     Q = Discard plan");
         table(t, s);
-        mvprintw(12, 3, "J/K select slot    D delete slot    C create in largest gap");
-        mvprintw(13, 3, "%s", t->existing ? "I install inside selected region    N/P next/previous page"
-                                        : "I install inside selected region    W use entire disk");
-        mvprintw(14, 3, "Q discard and return to disks");
+        dialogLine(11, TITLE, "C = Create in largest gap     D = Delete slot");
+        dialogLine(12, TITLE, "%s", t->existing ? "N/P = Next or previous page" : "W = Use entire disk");
+        dialogLine(17, TITLE, "Largest free region   %u MiB                 No changes written", gap(t).count / MIB);
         int paired = pairedEsp(t, s);
         if (paired >= 0) {
-            mvprintw(16, 3, "I reinstalls into EFS slot %d and reformats its ESP in slot %d.",
+            dialogLine(14, WARNING, "I reinstalls into EFS slot %d and reformats its ESP in slot %d.",
                      s + 1, paired + 1);
         } else {
-            mvprintw(16, 3, "Installation splits the region into a 16 MiB ESP and EFS.");
-            mvprintw(17, 3, "Requires 24 MiB and one additional unused slot.");
+            dialogLine(14, PANEL, "Installation splits the region into a 16 MiB ESP and EFS.");
+            dialogLine(15, PANEL, "Requires 24 MiB and one additional unused slot.");
         }
         int c = key();
         if (c == 'q')
@@ -402,37 +450,37 @@ static int partition(Target *t) {
 static int confirm(Target *t) {
     int next = 0;
     do {
-        heading("Review final partition table");
+        page(4, "Confirm Installation", 19, "Q = Cancel");
         table(t, -1);
-        attron(COLOR_PAIR(2) | A_BOLD);
-        mvprintw(12, 3, "%s", t->existing ? "WARNING: Update both GPT copies. Unlisted partitions stay intact."
+        dialogLine(11, WARNING, "%s", t->existing ? "WARNING: Update both GPT copies. Unlisted partitions stay intact."
             : t->gpt ? "WARNING: Write protective MBR, primary GPT and backup GPT."
                      : "WARNING: Replace MBR, active flags and boot sectors 1-48.");
-        mvprintw(13, 3, "Format ESP #%d (LBA %u) and EFS #%d (LBA %u).",
+        dialogLine(12, WARNING, "Format ESP #%d (LBA %u) and EFS #%d (LBA %u).",
                  t->esp+1, t->parts[t->esp].start, t->efs+1, t->parts[t->efs].start);
-        attroff(COLOR_PAIR(2) | A_BOLD);
-        int row = 14;
+        int row = 13;
         for (; next < t->slots; ++next) {
             Part old = t->before[next];
             if (!old.type || (next != t->esp && next != t->efs && t->parts[next].type)) continue;
-            if (row == 19) break;
-            mvprintw(row++, 3, "Remove old slot %d  LBA %u  sectors %u", next+1, old.start, old.count);
+            if (row == 17) break;
+            dialogLine(row++, PANEL, "Remove old slot %d  LBA %u  sectors %u", next+1, old.start, old.count);
         }
         if (next < t->slots) {
-            mvprintw(20, 3, "Enter reviews more removals. Any other key cancels.");
+            footer("ENTER = Review more removals     Any other key = Cancel");
             int c = key();
             if (c != '\n' && c != KEY_ENTER) return 0;
         }
     } while (next < t->slots);
     char label[80], expected[24], typed[24];
     snprintf(expected, sizeof expected, "install %u", t->disk);
-    snprintf(label, sizeof label, "Type '%s' and Enter to write, Q cancels: ", expected);
+    snprintf(label, sizeof label, "Type '%s' and press ENTER to write to disk > ", expected);
     return prompt(label, typed, 23) && !strcmp(expected, typed);
 }
 
 static void deploy(Target *t);
 
-void RunInstaller(int uefi) {
+static void addFeatures(void);
+
+static void runSetup(int uefi, int features) {
     if (FsSystemDisk() == -2) {
         printf("No verified EFS installation source.\n");
         return;
@@ -447,13 +495,29 @@ void RunInstaller(int uefi) {
     noecho();
     keypad(stdscr, TRUE);
     curs_set(0);
+    if (COLS < 80 || LINES < 25) {
+        endwin();
+        delscreen(screen);
+        InstallerActive = 0;
+        ConsoleResetAnsi();
+        printf("Setup requires at least 80 columns and 25 rows.\n");
+        return;
+    }
     if (has_colors()) {
         start_color();
-        init_pair(1, COLOR_CYAN, COLOR_BLACK);
-        init_pair(2, COLOR_RED, COLOR_BLACK);
+        init_pair(DESKTOP, COLOR_WHITE, COLOR_BLUE);
+        init_pair(PANEL, COLOR_BLACK, COLOR_WHITE);
+        init_pair(TITLE, COLOR_BLUE, COLOR_WHITE);
+        init_pair(FOCUS, COLOR_WHITE, COLOR_BLUE);
+        init_pair(WARNING, COLOR_WHITE, COLOR_RED);
+        init_pair(SHADOW, COLOR_BLACK, COLOR_BLACK);
+        init_pair(FIELD, COLOR_BLACK, COLORS >= 16 ? COLOR_WHITE + 8 : COLOR_WHITE);
+        init_pair(ACCENT, COLOR_YELLOW, COLOR_BLUE);
+        bkgdset(' ' | COLOR_PAIR(DESKTOP));
     }
     static Target t;
-    while (selectDisk(&t)) {
+    if (features) addFeatures();
+    while (!features && selectDisk(&t)) {
         if (!loadTable(&t, uefi)) {
             notice("Unreadable, too small, unsupported or inconsistent table.");
             continue;
@@ -462,11 +526,25 @@ void RunInstaller(int uefi) {
         if (partition(&t))
             deploy(&t);
     }
+    bkgdset(' ');
+    attrset(A_NORMAL);
+    erase();
+    refresh();
     endwin();
     delscreen(screen);
     InstallerActive = 0;
     ConsoleResetAnsi();
     clearerr(stdin);
+}
+
+void RunInstaller(int uefi) { runSetup(uefi, 0); }
+
+void RunSetup(void) {
+    if (FsSystemDisk() < 0 || !FsIsEfs(2)) {
+        printf("Boot the installed EFS system to add features. Use install for disk setup.\n");
+        return;
+    }
+    runSetup(0, 1);
 }
 
 typedef struct {
@@ -482,11 +560,21 @@ typedef struct {
 } Source;
 
 static void progress(const char *text) {
-    move(8, 3);
-    clrtoeol();
-    addstr(text);
+    dialogLine(5, TITLE, "%s", text);
     refresh();
     FsSerialPrintf("Installer: %s\n", text);
+}
+
+// The bar measures the current operation, not estimated time remaining.
+static void meter(const char *units, unsigned done, unsigned total) {
+    enum { WIDTH = INNER - 8 };
+    unsigned filled = WIDTH * done / total;
+    dialogLine(7, PANEL, "%s    %u of %u", units, done, total);
+    strip(top+8, left+2, WIDTH, FIELD);
+    if (filled) strip(top+8, left+2, filled, FOCUS);
+    paint(TITLE);
+    mvprintw(top+8, left+INNER-4, "%3u%%", 100 * done / total);
+    refresh();
 }
 
 // Snapshot all inputs before formatting. Only the manifest's system files
@@ -513,7 +601,7 @@ static int addFile(Source *src, const char *path) {
 
 typedef struct {
     char *path;
-    int required, selected, remote;
+    int required, selected, remote, installed;
 } Item;
 
 static int validPath(const char *path) {
@@ -535,8 +623,8 @@ static int validPath(const char *path) {
 }
 
 // Parse a private snapshot. Legacy plain paths are mandatory. The kernel
-// must always be first and the on-target list contains only installed files.
-static int chooseFiles(Source *src) {
+// must always be first. Preserve every download for later Setup runs.
+static int chooseFiles(Source *src, int features) {
     if (!FsFlushWrites() || !addFile(src, "/INSTALL.LST"))
         return 0;
     File *list = &src->files[0];
@@ -565,52 +653,73 @@ static int chooseFiles(Source *src) {
             if (!strcmp(items[i].path, path))
                 return 0;
         if (mode == '@' && !PackageKnown(path)) return 0;
-        items[count++] = (Item){path, mode == '!', mode == '!' || mode == '+', mode == '@'};
+        int installed = 0;
+        if (mode == '@') {
+            char target[256] = "C:";
+            FsDirEntry entry;
+            strcpy(target + 2, path);
+            installed = FsFindPath((const CHAR8 *)target, &entry);
+        }
+        items[count++] = (Item){path, mode == '!', mode == '!' || mode == '+' || installed,
+                                mode == '@', installed};
     }
     if (!count)
         return 0;
 
+    if (features) {
+        unsigned n = 0;
+        for (unsigned i = 0; i < count; ++i)
+            if (items[i].remote) items[n++] = items[i];
+        count = n;
+        if (!count) {
+            notice("This installation has no downloads in INSTALL.LST.");
+            return -1;
+        }
+    }
     unsigned cursor = 0;
     for (;;) {
-        heading("Choose files to install");
-        mvprintw(4, 3, "J/K move    Space toggle    Enter prepare selected files    Q cancel");
-        mvprintw(5, 3, "[*] required   [X] selected   [ ] omitted");
-        unsigned first = cursor / 12 * 12;
-        for (unsigned i = first; i < count && i < first + 12; i++) {
-            if (cursor == i) attron(A_REVERSE);
-            mvprintw(7 + i - first, 3, "[%c] %.50s%s",
-                     items[i].required ? '*' : items[i].selected ? 'X' : ' ', items[i].path,
-                     items[i].remote ? "  (GitHub + compile)" : "");
-            if (cursor == i) attroff(A_REVERSE);
-        }
-        mvprintw(20, 3, "File %u of %u", cursor + 1, count);
+        page(features ? 0 : 3, features ? "Add Features" : "Select Components", 19,
+             "UP/DOWN or J/K = Move     SPACE = Toggle     ENTER = Continue     Q = Cancel");
+        dialogLine(2, PANEL, features ? "Select downloads to add to C:. Existing files are kept." :
+                   "Choose the files Setup should install. Required files are marked *.");
+        dialogLine(3, TITLE, "     File                                           Source");
+        unsigned first = cursor / 11 * 11;
+        for (unsigned i = first; i < count && i < first + 11; i++)
+            dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
+                 items[i].required ? '*' : items[i].selected ? 'X' : ' ', items[i].path,
+                 items[i].installed ? "On disk" : items[i].remote ? "GitHub + compile" : "Setup media");
+        dialogLine(16, TITLE, "File %u of %u", cursor + 1, count);
         if (items[cursor].remote)
-            mvprintw(21, 3, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
+            dialogLine(17, PANEL, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
         int c = key();
         if (c == 'q') return -1;
         if (c == '\n' || c == '\r' || c == KEY_ENTER) break;
         if ((c == 'j' || c == KEY_DOWN) && cursor + 1 < count) cursor++;
         if ((c == 'k' || c == KEY_UP) && cursor) cursor--;
-        if (c == ' ' && !items[cursor].required)
+        if (c == ' ' && !items[cursor].required && !(features && items[cursor].installed))
             items[cursor].selected = !items[cursor].selected;
     }
-    heading("Prepare files before disk review");
+    page(features ? 0 : 3, "Preparing Components", 10, "Please wait while Setup prepares the selected files.");
+    dialogLine(2, PANEL, "Setup is preparing the selected files in memory.");
     char selected[4097];
     size_t used = 0;
     for (unsigned i = 0; i < count; i++) {
-        if (!items[i].selected) continue;
-        if (items[i].remote) {
+        if (features && (!items[i].selected || items[i].installed)) continue;
+        if (!items[i].selected && !items[i].remote) continue;
+        if (items[i].selected && items[i].remote && !items[i].installed) {
             File *file = &src->files[src->count];
             if (!PackageBuild(items[i].path, &file->bytes, &file->size, progress))
                 return -2;
             strcpy(file->path, items[i].path);
             src->count++;
-        } else if (!addFile(src, items[i].path)) return 0;
+        } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
+        if (features) continue;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
-                         items[i].required ? "" : "+ ", items[i].path);
+                         items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
         if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
         used += n;
     }
+    if (features) return src->count > 1 ? 1 : -1;
     UINT8 *snapshot = malloc(used + 1);
     if (!snapshot) return 0;
     memcpy(snapshot, selected, used + 1);
@@ -618,6 +727,53 @@ static int chooseFiles(Source *src) {
     list->bytes = snapshot;
     list->size = used;
     return 1;
+}
+
+// Publish each complete download by rename. Never replace an existing file.
+static int addFeature(const File *file) {
+    CHAR8 temp[32], target[256] = "C:";
+    FsDirEntry entry;
+    if (!PackageKnown(file->path)) return 0;
+    strcpy((char *)target + 2, file->path);
+    if (FsFindPath(target, &entry)) return 0;
+    for (unsigned i = 0; i < 100; ++i) {
+        snprintf((char *)temp, sizeof temp, "C:/SETUP%u.TMP", i);
+        if (FsFindPath(temp, &entry)) continue;
+        if (!FsCreatePath(temp, 0, &entry)) return 0;
+        if (!FsWriteFile(&entry, file->bytes, file->size) || !FsFlushWrites() ||
+            !FsRenamePath(temp, target)) {
+            FsDeletePath(temp);
+            FsFlushWrites();
+            return 0;
+        }
+        return FsFlushWrites();
+    }
+    return 0;
+}
+
+static void addFeatures(void) {
+    Source src = {0};
+    page(0, "Add Features", 10, "Checking INSTALL.LST...");
+    int ready = chooseFiles(&src, 1);
+    PackageCleanup();
+    if (ready == -2) {
+        FsSerialPrintf("Installer: Network build failed\n");
+        notice("Online build failed. No files added.");
+    } else if (!ready) {
+        notice("Cannot read the installed package list.");
+    } else if (ready > 0) {
+        unsigned i = 1;
+        for (; i < src.count; ++i) {
+            if (!addFeature(&src.files[i])) break;
+            FsSerialPrintf("Installer: Added %s\n", src.files[i].path);
+        }
+        page(0, "Add Features", 10, "Press any key to return to the shell.");
+        dialogLine(2, TITLE, "Added %u of %u selected features to C:.", i-1, src.count-1);
+        if (i < src.count)
+            dialogLine(4, WARNING, "Failed writing %.50s. Check free space.", src.files[i].path);
+        key();
+    }
+    for (unsigned i = 0; i < src.count; ++i) free(src.files[i].bytes);
 }
 
 static int prepare(Target *t, Source *src) {
@@ -634,9 +790,11 @@ static int prepare(Target *t, Source *src) {
     src->esp = malloc(ESP_SIZE * 512);
     if (!src->esp)
         return 0;
-    for (unsigned i = 0; i < ESP_SIZE; i += CHUNK)
+    for (unsigned i = 0; i < ESP_SIZE; i += CHUNK) {
         if (!FsReadEsp(i, CHUNK, src->esp + i * 512))
             return 0;
+        if ((i + CHUNK) % MIB == 0) meter("MiB read", (i+CHUNK)/MIB, ESP_SIZE/MIB);
+    }
     UINT8 *vbr = src->esp;
     if (memcmp(vbr + 432, "EFI64VB1", 8) ||
         memcmp(vbr + 510,
@@ -697,6 +855,8 @@ static int targetWrite(void *ctx, uint64_t b, const void *data) {
 static int populate(Efs *fs, Source *src) {
     for (unsigned i = 0; i < src->count; ++i) {
         File *file = &src->files[i];
+        dialogLine(5, TITLE, "Copying %.60s", file->path);
+        refresh();
         for (char *p = file->path + 1; *p; ++p) {
             if (*p != '/')
                 continue;
@@ -709,6 +869,7 @@ static int populate(Efs *fs, Source *src) {
         if (efs_create(fs, file->path, EFS_FILE) ||
             efs_write(fs, file->path, 0, file->bytes, file->size))
             return 0;
+        meter("Files copied", i+1, src->count);
     }
     return 1;
 }
@@ -780,6 +941,7 @@ static int commitGpt(Target *t) {
 }
 
 static int install(Target *t, Source *src) {
+    meter("Files copied", 0, src->count);
     progress("Formatting EFS and copying system files...");
     EfsDevice dev = {t, t->parts[t->efs].count / 8, targetRead, targetWrite, NULL};
     EfsSuperblock sb;
@@ -801,10 +963,13 @@ static int install(Target *t, Source *src) {
         return 0;
     efs_unmount(fs);
 
+    meter("MiB verified", 0, ESP_SIZE/MIB);
     progress("Writing and verifying the FAT16 EFI system partition...");
-    for (UINT32 i = 0; i < ESP_SIZE; i += CHUNK)
+    for (UINT32 i = 0; i < ESP_SIZE; i += CHUNK) {
         if (!writeVerified(t, t->parts[t->esp].start + i, CHUNK, src->esp + i * 512))
             return 0;
+        if ((i + CHUNK) % MIB == 0) meter("MiB verified", (i+CHUNK)/MIB, ESP_SIZE/MIB);
+    }
     if (t->gpt) {
         progress("Writing and verifying backup and primary GPT...");
         return commitGpt(t);
@@ -815,11 +980,11 @@ static int install(Target *t, Source *src) {
 }
 
 static void deploy(Target *t) {
-    heading("Install EFI64-DOS");
-    mvprintw(5, 3, "Disk %u    %.40s    %.20s", t->disk, t->model, t->serial);
+    page(3, "Checking Setup Media", 10, "Please wait while Setup checks the installation files.");
+    dialogLine(2, PANEL, "Disk %u    %.40s    %.20s", t->disk, t->model, t->serial);
     progress("Checking installation files and available space...");
     Source src = {0};
-    int ready = chooseFiles(&src);
+    int ready = chooseFiles(&src, 0);
     PackageCleanup();
     if (ready > 0) FsSerialPrintf("Installer: Preparation complete\n");
     if (ready == -2) FsSerialPrintf("Installer: Network build failed\n");
@@ -827,8 +992,12 @@ static void deploy(Target *t) {
         notice("Network build failed. No disk changes. Retry or deselect online packages.");
     if (ready > 0 && !confirm(t))
         ready = -1;
-    if (ready > 0)
-        heading("Install EFI64-DOS");
+    if (ready > 0) {
+        page(5, "Installing EFI64-DOS", 12, "Please wait. Keep the computer turned on.");
+        dialogLine(2, PANEL, "Disk %u    %.40s    %.20s", t->disk, t->model, t->serial);
+        dialogLine(3, PANEL, "%s    EFI system partition #%d    EFS #%d", t->gpt ? "GPT" : "MBR",
+                   t->esp + 1, t->efs + 1);
+    }
     if (ready <= 0 || !prepare(t, &src)) {
         free(src.esp);
         for (unsigned i = 0; i < src.count; ++i)
@@ -838,12 +1007,13 @@ static void deploy(Target *t) {
         return;
     }
     int ok = install(t, &src);
+    page(5, ok ? "Setup Complete" : "Setup Failed", 12, "R = Restart computer");
     progress(ok ? "Installation complete. All writes verified."
                 : "Installation failed. The target may be incomplete.");
-    // The old mounted volumes and open handles are stale after repartitioning.
-    // Never resume the shell with that state.
-    mvprintw(11, 3, "Remove the installation medium before booting the target.");
-    mvprintw(13, 3, "Press R to restart, or power off the machine.");
+    dialogLine(2, ok ? TITLE : WARNING, "Disk %u    %.40s    %.20s", t->disk, t->model, t->serial);
+    dialogLine(7, PANEL, "%s", ok ? "Remove the installation medium before booting the target."
+                             : "Restart from the installation medium to try again.");
+    dialogLine(9, PANEL, "Press R to restart, or power off the machine.");
     while (key() != 'r') {
     }
     __asm__ volatile("cli; outb %0, $0x64" : : "a"((UINT8)0xfe));

@@ -2,6 +2,22 @@
 
 This component builds into the kernel so the installer can access the disk drivers. The menu and the shell command `install` both start the same PDCursesMod interface. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
 
+## Using Setup
+
+Setup uses a blue text screen with a centered dialog and a keyboard guide along
+the bottom. It needs at least 80 columns and 25 rows. The five steps are
+**Disk**, **Partitions**, **Files**, **Review** and **Install**.
+
+Use the arrow keys or **J/K** to move. Choose a disk with **Enter**, plan the
+partitions, then select optional files with **Space**. The partition screen
+shows the largest aligned free region. At review, check the disk number,
+partitions to format and any entries marked for removal. Type the displayed
+confirmation and press **Enter** to proceed, or press **Q** to cancel.
+
+The progress bar tracks each operation separately, including files copied
+and MiB verified. Wait for **Setup Complete** before removing the installation
+medium and pressing **R** to restart.
+
 ## Blank disks
 
 Boot the installation medium in the firmware mode you want to use on the
@@ -66,15 +82,11 @@ Extra inputs use their basenames on EFS. Use a quoted semicolon-separated list f
 
 ## At installation time
 
-After planning partitions, use J/K or the arrow keys and Space to change optional selections. Enter opens the final disk review. Q cancels before writing. The installer snapshots selected inputs from C and checks target capacity and identity before formatting. It writes a filtered manifest so future installations from that disk only offer files that were copied. Older unmarked paths remain required. The bootloader and configuration are installed with the ESP independently of the file list.
+After planning partitions, use J/K or the arrow keys and Space to change optional selections. Enter opens the final disk review. Q cancels before writing. The installer snapshots selected inputs from C and checks target capacity and identity before formatting. It retains selected local files and all download entries in the installed manifest. Older unmarked paths remain required. The bootloader and configuration are installed with the ESP independently of the file list.
 
 ## Installer-only ISO
 
-Build the workspace target `installer-iso` for [NETWORK.LST](NETWORK.LST).
-Each `@ /NAME.EXE` is initially unchecked. Only supported recipes in
-[src/packages.inc](src/packages.inc) can be built. The CD carries guest
-TinyCC, its runtime, curses.h and libpdcurses.a so the target disk does
-not need an installed SDK. TCC and DEMO.C can also be copied locally.
+The workspace target `installer-iso` reads the [system catalog](https://github.com/EFI64-DOS/system/blob/main/packages.json) at build time. CMake generates the media profile and trusted recipes together. Each download becomes an unchecked `@ /NAME.EXE` entry in `C:/INSTALL.LST`. TinyCC, its runtime, curses.h and libpdcurses.a are installed for future builds.
 Leave GitHub entries unchecked for an offline install.
 
 With a selection, the guest obtains a DHCP lease, resolves names, sets UTC
@@ -83,10 +95,14 @@ ISRG X1/X2 trust anchors. Provide RDRAND, DNS, UDP 123 and HTTPS access.
 The installer checks the ordered source paths, lengths and bytes against
 pinned SHA-256 hashes before compiling in RAM. Download or build failure
 stops preparation before disk writes. Review the final disk selection.
-The installed manifest lists local copies. Games require separate data.
+The installed manifest keeps downloads available. Games require separate data.
 
-To update recipes, review the relevant component and upstream HEADs, run
-`python3 installer/tools/lock.py` from the workspace, review the generated
+## Add features after installation
+
+Boot the installed disk, run `setup`, select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
+
+To update a recipe, review the corresponding checkout and run
+`python3 system/tools/packages.py --pin MAKE.EXE 0 pdpmake` from the workspace, review the generated
 diff and ensure every revision is public before rebuilding. Set TLS_ROOTS
 to a Mozilla PEM bundle containing both anchors if the Homebrew default
 is unavailable. Treat the media and the pinned code as trusted. The installer runs in the kernel. Guest TinyCC runs in Ring 3 with a private RAM file interface.

@@ -2,6 +2,12 @@
 set(INSTALLER_EXTRA_FILES "" CACHE STRING "Additional files to package at the root of EFS")
 target_sources(KERNEL.EXE PRIVATE src/installer.c)
 target_include_directories(KERNEL.EXE PRIVATE include)
+set(catalog "${EFI64DOS_WORKSPACE}/system")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${catalog}/packages.json" "${catalog}/tools/packages.py")
+execute_process(COMMAND python3 "${catalog}/tools/packages.py" --output "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND_ERROR_IS_FATAL ANY)
+set(SETUP_PROFILE "${CMAKE_CURRENT_BINARY_DIR}/NETWORK.LST" PARENT_SCOPE)
 set(INSTALLER_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/INSTALL.LST" CACHE FILEPATH
     "File selection for installation media")
 
