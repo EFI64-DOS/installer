@@ -224,12 +224,15 @@ static int streamPath(const char *name,struct stat *out) { return fail(ENOENT); 
 static const OsFileApi streams = {
     TlsOpen,TlsRead,TlsWrite,streamSeek,streamClose,streamStat,streamPath,syncFile,noDir
 };
-int RunTlsFilter(const char *host) {
+int RunTlsFilter(const char *host,const char *path,const uint8_t *image,size_t size) {
     OsApi api=compilerApi;
     api.Files=&streams;
-    char *args[]={(char *)providerPath,(char *)host,NULL};
-    FsSerialPrintf("Setup TLS service %s\n",providerPath);
-    return ExecEdosProgram(work->provider.bytes,work->provider.size,args,&api,NULL);
+    char *args[]={(char *)path,(char *)host,NULL};
+    FsSerialPrintf("TLS service %s\n",path);
+    return ExecEdosProgram(image,size,args,&api,path);
+}
+int SetupTlsFilter(const char *host) {
+    return RunTlsFilter(host,providerPath,work->provider.bytes,work->provider.size);
 }
 
 static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
@@ -282,8 +285,8 @@ int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progr
         work->provider.bytes = work->compiler.bytes = work->header.bytes = work->library.bytes = NULL;
         if (!providerPath || !media(&work->provider,providerPath) || !media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
     }
-    if (package->curses && (!media(&work->header,"C:/curses.h") ||
-                             !media(&work->library,"C:/libpdcurses.a"))) return 0;
+    if (package->curses && (!media(&work->header,"C:/usr/include/curses.h") ||
+                             !media(&work->library,"C:/usr/lib64/libpdcurses.a"))) return 0;
     work->count = work->used = 0;
     char message[96];
     for (unsigned i = 0; i < 2 && package->parts[i].repo; i++) {

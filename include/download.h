@@ -7,4 +7,7 @@ int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t 
 int TlsOpen(const char *,int,...);
 _READ_WRITE_RETURN_TYPE TlsRead(int,void *,size_t);
 _READ_WRITE_RETURN_TYPE TlsWrite(int,const void *,size_t);
-int RunTlsFilter(const char *host);
+int TlsBusy(void);
+int TlsClient(const char *,uint16_t,const void *,size_t,void *,size_t);
+int RunTlsFilter(const char *host,const char *path,const uint8_t *image,size_t size);
+int SetupTlsFilter(const char *host);

@@ -20,7 +20,7 @@ medium and pressing **R** to restart.
 
 ## System directories
 
-Every fresh installation creates `/usr/bin`, `/usr/include`, `/bin` and an empty `/tmp` mount point on EFS. The kernel mounts a fresh RAM-only filesystem at `/tmp` on each boot. The image builder always includes the kernel, the required BusyBox and runit groups and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel, shell, runit executables and /etc scripts before booting this version.
+Every fresh installation creates `/usr/bin`, the `include`, `lib` and `lib64` directories under both `/usr` and `/usr/local`, `/bin` and an empty `/tmp` mount point on EFS. The kernel mounts a fresh RAM-only filesystem at `/tmp` on each boot. The image builder always includes the kernel, the required BusyBox and runit groups and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel, shell, runit executables and /etc scripts before booting this version.
 
 ## Blank disks
 
@@ -90,12 +90,12 @@ After planning partitions, use J/K or the arrow keys and Space to change optiona
 
 ## Installer-only ISO
 
-The workspace target `installer-iso` reads the [system catalog](https://github.com/EFI64-DOS/system/blob/main/packages.json) at build time. CMake generates the media profile and trusted recipes together. Each download becomes an unchecked `@ /NAME.EXE` entry in `C:/INSTALL.LST`. TinyCC, its runtime, curses.h and libpdcurses.a are installed for future builds.
+The workspace target `installer-iso` reads the [system catalog](https://github.com/EFI64-DOS/system/blob/main/packages.json) at build time. CMake generates the media profile and trusted recipes together. Each download becomes an unchecked `@ /NAME.EXE` entry in `C:/INSTALL.LST`. TinyCC uses the platform headers in `/usr/include` and the static runtime and PDCurses archives in `/usr/lib64`. Root links `/include`, `/lib` and `/lib64` point into `/usr`.
 Leave GitHub entries unchecked for an offline install.
 
 With a selection, the guest obtains a DHCP lease, resolves names, sets UTC
 from pool.ntp.org and connects to codeload.github.com over TLS 1.2 or later using
-ISRG X1/X2 trust anchors. Provide RDRAND, DNS, UDP 123 and HTTPS access.
+the configured CA bundle, including ISRG X1/X2. Provide RDRAND, DNS, UDP 123 and HTTPS access.
 Setup starts a short-lived Ring 3 TLS process per request. Leave OpenSSL checked to install /bin/OPENSSL.EXE or clear it to install /bin/MBEDTLS.EXE. The installed manifest records only the chosen service. Failed certificate checks abort the download.
 The installer checks the ordered source paths, lengths and bytes against
 pinned SHA-256 hashes before compiling in RAM. Download or build failure
@@ -109,5 +109,5 @@ Boot the installed disk and run `setup` or `setup.exe` from any directory. BusyB
 To update a recipe, review the corresponding checkout and run
 `python3 system/tools/packages.py --pin MAKE.EXE 0 pdpmake` from the workspace, review the generated
 diff and ensure every revision is public before rebuilding. Set TLS_ROOTS
-to a Mozilla PEM bundle containing both anchors if the Homebrew default
+to a public Mozilla PEM bundle containing both anchors if the Homebrew default
 is unavailable. Treat the media and the pinned code as trusted. The installer runs in the kernel. Guest TinyCC runs in Ring 3 with a private RAM file interface.

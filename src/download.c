@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* A bounded HTTP/1.1 client for immutable GitHub source archives only. */
+/* TLS transport shared by Setup and the userland request API. */
 #include "download.h"
 #include "dev.h"
+#include "fs.h"
+#include "heap.h"
+#include "clock.h"
+#include "ntp.h"
+#include <errno.h>
 #include "user.h"
 #include "ip_stack.h"
-extern void FsSerialPrintf(const char *, ...);
 #include "lwip/tcp.h"
 #include "lwip/sys.h"
 #include <stdio.h>
@@ -119,12 +123,13 @@ static int body(uint8_t *buf, size_t len, size_t *size) {
 }
 
 
-// Only one installer runs at a time. Its synchronous child has access to
+// Only one exchange runs at a time. Its synchronous child has access to
 // these three bounded streams, never to arbitrary sockets or mounted files.
 enum { TCP_STREAM=40, RANDOM_STREAM, DATA_STREAM };
 typedef struct {
     Stream tcp;
-    char request[384];
+    char request[OS_TLS_MAX_REQUEST+1];
+    int overflow;
     size_t pending, used, capacity;
     uint8_t *response;
 } Exchange;
@@ -149,37 +154,39 @@ _READ_WRITE_RETURN_TYPE TlsRead(int fd,void *buf,size_t n) {
 _READ_WRITE_RETURN_TYPE TlsWrite(int fd,const void *buf,size_t n) {
     if (!active || !n) return 0;
     if (fd==TCP_STREAM) return sendBytes(&active->tcp,buf,n);
-    if (fd!=DATA_STREAM || n>=active->capacity-active->used) return -1;
+    if (fd!=DATA_STREAM) return -1;
+    if (n>active->capacity-active->used) {
+        active->overflow=1;
+        return -1;
+    }
     memcpy(active->response+active->used,buf,n);
     active->used+=n;
     return n;
 }
 
-int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t limit, size_t *length) {
+static int busy;
+int TlsBusy(void) { return busy; }
+
+static int transfer(Exchange *x,const char *host,uint16_t port,
+                    const char *path,const uint8_t *image,size_t size) {
     uint32_t ip;
-    if (active || !limit || IpResolve(HOST,&ip)) return 0;
-    Exchange x={.response=data,.capacity=limit};
-    int n=snprintf(x.request,sizeof x.request,
-        "GET /%s/tar.gz/%s HTTP/1.1\r\nHost: " HOST "\r\nUser-Agent: EFI64-DOS\r\nConnection: close\r\n\r\n",repo,revision);
-    if (n<=0 || n>=(int)sizeof x.request) return 0;
-    x.pending=n;
+    if (IpResolve(host,&ip)) return -EHOSTUNREACH;
     ip_addr_t addr={lwip_htonl(ip)};
-    Stream *s=&x.tcp;
+    Stream *s=&x->tcp;
     s->start=s->activity=sys_now();
     s->pcb=tcp_new();
-    if (!s->pcb) return 0;
-    int ok=0;
+    if (!s->pcb) return -ENOMEM;
+    int result=-ECONNREFUSED;
     tcp_arg(s->pcb,s);
     tcp_err(s->pcb,lost);
     tcp_recv(s->pcb,incoming);
-    if (tcp_connect(s->pcb,&addr,443,connected)!=ERR_OK) goto done;
+    if (tcp_connect(s->pcb,&addr,port,connected)!=ERR_OK) goto done;
     while (!s->connected) if (!pump(s)) goto done;
-    active=&x;
-    int rc=RunTlsFilter(HOST);
+    active=x;
+    int rc=image ? RunTlsFilter(host,path,image,size) : SetupTlsFilter(host);
     active=NULL;
-    data[x.used]=0;
-    ok=!rc && body(data,x.used,length);
-    FsSerialPrintf("HTTPS %s service exit %d bytes %u HTTP %d\n",repo,rc,(unsigned)x.used,ok);
+    FsSerialPrintf("TLS service exit %d bytes %u\n",rc,(unsigned)x->used);
+    result=x->overflow ? -EMSGSIZE : rc==9 ? -EACCES : rc ? -EIO : (int)x->used;
 done:
     if (s->pcb) {
         tcp_arg(s->pcb,NULL);
@@ -188,5 +195,71 @@ done:
         tcp_abort(s->pcb);
     }
     if (s->incoming) pbuf_free(s->incoming);
-    return ok;
+    return result;
+}
+
+// Accept DNS names only. An IP literal needs a different certificate check.
+static int validName(const char *s) {
+    unsigned label=0,letters=0;
+    for (;*s;s++) {
+        if (*s=='.') {
+            if (!label || s[-1]=='-') return 0;
+            label=0;
+            continue;
+        }
+        if ((*s>='a' && *s<='z') || (*s>='A' && *s<='Z')) letters++;
+        else if (*s=='-' ? !label : (*s<'0' || *s>'9')) return 0;
+        if (++label>63) return 0;
+    }
+    return letters && label && s[-1]!='-';
+}
+
+int TlsClient(const char *host,uint16_t port,const void *request,size_t length,
+              void *response,size_t capacity) {
+    if (!validName(host) || length>OS_TLS_MAX_REQUEST) return -EINVAL;
+    if (busy) return -EBUSY;
+    busy=1;
+    Exchange x={.response=response,.capacity=capacity,.pending=length};
+    memcpy(x.request,request,length);
+    FsDirEntry file;
+    const char *path="C:/bin/OPENSSL.EXE";
+    int rc=-ENOENT;
+    if (!FsFindPath((const CHAR8 *)path,&file)) {
+        path="C:/bin/MBEDTLS.EXE";
+        if (!FsFindPath((const CHAR8 *)path,&file)) goto done;
+    }
+    rc=-EACCES;
+    if (file.IsDirectory || file.uid || (file.permissions&0022) ||
+        file.FileSize<64 || file.FileSize>(4u<<20)) goto done;
+    uint8_t *image=HeapTryAlloc(file.FileSize);
+    if (!image) { rc=-ENOMEM; goto done; }
+    rc=-EIO;
+    if (FsReadFile(&file,image,file.FileSize)==file.FileSize) {
+        uint64_t sample;
+        rc=0;
+        if (!ClockHasTimeSample()) {
+            int adapter=IpActive();
+            rc=NtpQueryHost(adapter<0 ? 0 : adapter,"pool.ntp.org",&sample);
+            if (!rc) ClockSetRealtime(sample);
+        }
+        if (!rc) rc=transfer(&x,host,port,path,image,file.FileSize);
+    }
+    free(image);
+done:
+    busy=0;
+    return rc;
+}
+
+int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t limit, size_t *length) {
+    if (busy || !limit) return 0;
+    Exchange x={.response=data,.capacity=limit-1};
+    int n=snprintf(x.request,sizeof x.request,
+        "GET /%s/tar.gz/%s HTTP/1.1\r\nHost: " HOST "\r\nUser-Agent: EFI64-DOS\r\nConnection: close\r\n\r\n",repo,revision);
+    if (n<=0 || n>=(int)sizeof x.request) return 0;
+    x.pending=n;
+    busy=1;
+    int rc=transfer(&x,HOST,443,NULL,NULL,0);
+    busy=0;
+    data[x.used]=0;
+    return rc>0 && body(data,x.used,length);
 }

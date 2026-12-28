@@ -566,7 +566,7 @@ enum { BUSYBOX_COUNT = sizeof busyboxFiles / sizeof *busyboxFiles };
 
 typedef struct {
     UINT8 *esp;
-    File files[31 + BUSYBOX_COUNT + INIT_COUNT];
+    File files[40 + BUSYBOX_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
 
@@ -642,7 +642,7 @@ static int chooseFiles(Source *src, int features) {
     char *line = (char *)list->bytes;
     if (memchr(line, 0, list->size))
         return 0;
-    Item items[31];
+    Item items[40];
     unsigned count = 0;
     while (*line) {
         char *path = line;
@@ -651,7 +651,7 @@ static int chooseFiles(Source *src, int features) {
             *line++ = 0;
         if (!*path || *path == '#')
             continue;
-        if (count == 31)
+        if (count == 40)
             return 0;
         char mode = '!';
         if (strchr("!+-@", path[0]) && path[1] == ' ') {
@@ -772,7 +772,7 @@ static int chooseFiles(Source *src, int features) {
             items[tls].selected=1;
         } else {
             PackageProvider(0);
-            if (count==31) return 0;
+            if (count==40) return 0;
             items[count++]=(Item){"/bin/MBEDTLS.EXE",1,1,0,0};
         }
     }
@@ -1009,9 +1009,12 @@ static int targetWrite(void *ctx, uint64_t b, const void *data) {
 }
 
 static int populate(Efs *fs, Source *src) {
-    static const char *const dirs[] = {"/tmp","/usr","/usr/bin","/usr/include","/bin"};
+    static const char *const dirs[] = {"/tmp","/usr","/usr/bin","/usr/include","/usr/lib","/usr/lib64","/usr/local","/usr/local/include",
+        "/usr/local/lib","/usr/local/lib64","/bin"};
     for (unsigned i=0; i<sizeof dirs/sizeof *dirs; ++i)
         if (efs_create(fs,dirs[i],EFS_DIR)) return 0;
+    if (efs_symlink(fs,"usr/lib","/lib") || efs_symlink(fs,"usr/lib64","/lib64") ||
+        efs_symlink(fs,"usr/include","/include")) return 0;
     for (unsigned i = 0; i < src->count; ++i) {
         File *file = &src->files[i];
         dialogLine(5, TITLE, "Copying %.60s", file->path);
