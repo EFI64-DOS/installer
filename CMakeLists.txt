@@ -15,12 +15,21 @@ set(SETUP_PROFILE "${CMAKE_CURRENT_BINARY_DIR}/NETWORK.LST" PARENT_SCOPE)
 set(INSTALLER_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/INSTALL.LST" CACHE FILEPATH
     "File selection for installation media")
 
+prepare_source(MbedTLS Mbed-TLS/mbedtls 0bebf8b8c7f07abe3571ded48a11aa907a1ffb20 library/ssl_tls.c)
 set(TLS_ROOTS "/opt/homebrew/etc/ca-certificates/cert.pem" CACHE FILEPATH "Mozilla CA bundle")
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/trust.h"
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/roots.py" "${TLS_ROOTS}" "${CMAKE_CURRENT_BINARY_DIR}/trust.h"
     DEPENDS tools/roots.py "${TLS_ROOTS}" VERBATIM)
 target_include_directories(KERNEL.EXE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_sources(KERNEL.EXE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/trust.h")
+add_custom_target(tls-roots DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/trust.h")
+# Only hashes, PBKDF2 and constant-time primitives for offline kernel operations.
+file(GLOB crypto_sources CONFIGURE_DEPENDS upstream/library/*.c)
+add_library(account_crypto STATIC ${crypto_sources})
+target_compile_definitions(account_crypto PUBLIC MBEDTLS_CONFIG_FILE="account_crypto.h")
+target_include_directories(account_crypto PUBLIC tls upstream/include)
+target_link_libraries(account_crypto PRIVATE kernel_platform)
+target_compile_options(account_crypto PRIVATE -O2 -U_MSC_VER -Wno-macro-redefined)
+target_link_libraries(KERNEL.EXE PRIVATE account_crypto)
 target_sources(KERNEL.EXE PRIVATE src/download.c)
 set_source_files_properties(src/download.c TARGET_DIRECTORY KERNEL.EXE PROPERTIES COMPILE_OPTIONS "-U_MSC_VER")
 target_sources(KERNEL.EXE PRIVATE src/packages.c)

@@ -9,7 +9,7 @@
 #include "ntp.h"
 #include "clock.h"
 #include "ip_stack.h"
-#include <openssl/evp.h>
+#include <mbedtls/sha256.h>
 #include <zlib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -45,7 +45,7 @@ typedef struct { Input *file; unsigned pos; } Handle;
 typedef struct {
     uint8_t gzip[GZIP_LIMIT], tar[TAR_LIMIT];
     size_t used;
-    Input files[MAX_FILES], compiler, header, library, output;
+    Input files[MAX_FILES], compiler, provider, header, library, output;
     unsigned count;
     Handle fd[OS_FD_LIMIT];
     char *args[MAX_FILES + 12];
@@ -70,6 +70,7 @@ static int media(Input *file, const char *path) {
 void PackageCleanup(void) {
     if (!work) return;
     free(work->compiler.bytes);
+    free(work->provider.bytes);
     free(work->header.bytes);
     free(work->library.bytes);
     free(work);
@@ -90,9 +91,9 @@ static int unpack(const Archive *a, size_t length) {
     if (rc != Z_STREAM_END) return 0;
     work->used += z.total_out;
     uint8_t *end = tar + z.total_out;
-    EVP_MD_CTX *hash=EVP_MD_CTX_new();
-    if (!hash) return 0;
-    if (!EVP_DigestInit_ex(hash,EVP_sha256(),NULL)) goto bad_digest;
+    mbedtls_sha256_context hash;
+    mbedtls_sha256_init(&hash);
+    if (mbedtls_sha256_starts(&hash,0)) goto bad_digest;
     for (const char *name = a->paths; *name;) {
         const char *space = strchr(name, ' ');
         if (!space || work->count >= MAX_FILES) goto bad_digest;
@@ -111,9 +112,9 @@ static int unpack(const Archive *a, size_t length) {
                 strcpy(file->name, base ? base + 1 : rel);
                 file->bytes = p + 512;
                 file->size = size;
-                if (!EVP_DigestUpdate(hash, (uint8_t *)rel, n+1) ||
-                    !EVP_DigestUpdate(hash, (uint8_t *)&file->size, 4) ||
-                    !EVP_DigestUpdate(hash, file->bytes, file->size)) goto bad_digest;
+                if (mbedtls_sha256_update(&hash, (uint8_t *)rel, n+1) ||
+                    mbedtls_sha256_update(&hash, (uint8_t *)&file->size, 4) ||
+                    mbedtls_sha256_update(&hash, file->bytes, file->size)) goto bad_digest;
                 break;
             }
             p += 512 + padded;
@@ -122,15 +123,15 @@ static int unpack(const Archive *a, size_t length) {
         name = space + 1;
     }
     uint8_t digest[32];
-    if (!EVP_DigestFinal_ex(hash,digest,NULL)) goto bad_digest;
-    EVP_MD_CTX_free(hash);
+    if (mbedtls_sha256_finish(&hash,digest)) goto bad_digest;
+    mbedtls_sha256_free(&hash);
     const char *hex = "0123456789abcdef";
     for (int i = 0; i < 32; i++)
         if (a->digest[2*i] != hex[digest[i] >> 4] || a->digest[2*i+1] != hex[digest[i] & 15])
             return 0;
     return 1;
 bad_digest:
-    EVP_MD_CTX_free(hash);
+    mbedtls_sha256_free(&hash);
     return 0;
 }
 
@@ -212,6 +213,25 @@ static OsApi compilerApi = {
     .GetChar = noChar, .Print = logText
 };
 
+static const char *providerPath;
+void PackageProvider(int openssl) {
+    providerPath=openssl ? "C:/bin/OPENSSL.EXE" : "C:/bin/MBEDTLS.EXE";
+}
+static int streamClose(int fd) { return 0; }
+static off_t streamSeek(int fd,off_t delta,int how) { return fail(ESPIPE); }
+static int streamStat(int fd,struct stat *out) { return fail(EBADF); }
+static int streamPath(const char *name,struct stat *out) { return fail(ENOENT); }
+static const OsFileApi streams = {
+    TlsOpen,TlsRead,TlsWrite,streamSeek,streamClose,streamStat,streamPath,syncFile,noDir
+};
+int RunTlsFilter(const char *host) {
+    OsApi api=compilerApi;
+    api.Files=&streams;
+    char *args[]={(char *)providerPath,(char *)host,NULL};
+    FsSerialPrintf("Setup TLS service %s\n",providerPath);
+    return ExecEdosProgram(work->provider.bytes,work->provider.size,args,&api,NULL);
+}
+
 static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
     char **args = work->args;
     int argc = 0;
@@ -259,8 +279,8 @@ int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progr
         } else if (IpDhcp(0)) return 0;
         work = malloc(sizeof(*work));
         if (!work) return 0;
-        work->compiler.bytes = work->header.bytes = work->library.bytes = NULL;
-        if (!media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
+        work->provider.bytes = work->compiler.bytes = work->header.bytes = work->library.bytes = NULL;
+        if (!providerPath || !media(&work->provider,providerPath) || !media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
     }
     if (package->curses && (!media(&work->header,"C:/curses.h") ||
                              !media(&work->library,"C:/libpdcurses.a"))) return 0;

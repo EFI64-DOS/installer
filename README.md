@@ -94,8 +94,9 @@ The workspace target `installer-iso` reads the [system catalog](https://github.c
 Leave GitHub entries unchecked for an offline install.
 
 With a selection, the guest obtains a DHCP lease, resolves names, sets UTC
-from pool.ntp.org and connects to codeload.github.com with OpenSSL over TLS 1.2 or later using
+from pool.ntp.org and connects to codeload.github.com over TLS 1.2 or later using
 ISRG X1/X2 trust anchors. Provide RDRAND, DNS, UDP 123 and HTTPS access.
+Setup starts a short-lived Ring 3 TLS process per request. Leave OpenSSL checked to install /bin/OPENSSL.EXE or clear it to install /bin/MBEDTLS.EXE. The installed manifest records only the chosen service. Failed certificate checks abort the download.
 The installer checks the ordered source paths, lengths and bytes against
 pinned SHA-256 hashes before compiling in RAM. Download or build failure
 stops preparation before disk writes. Review the final disk selection.

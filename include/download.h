@@ -3,3 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t limit, size_t *length);
+#include <sys/types.h>
+int TlsOpen(const char *,int,...);
+_READ_WRITE_RETURN_TYPE TlsRead(int,void *,size_t);
+_READ_WRITE_RETURN_TYPE TlsWrite(int,const void *,size_t);
+int RunTlsFilter(const char *host);

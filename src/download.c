@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* A bounded HTTP/1.1 client for immutable GitHub source archives only. */
 #include "download.h"
-#include "trust.h"
+#include "dev.h"
+#include "user.h"
 #include "ip_stack.h"
 extern void FsSerialPrintf(const char *, ...);
 #include "lwip/tcp.h"
 #include "lwip/sys.h"
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-#include <openssl/rand.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,89 +118,75 @@ static int body(uint8_t *buf, size_t len, size_t *size) {
     return 0;
 }
 
-static int netRead(BIO *bio, char *buf, int len) {
-    return len>0 ? receiveBytes(BIO_get_data(bio),(unsigned char *)buf,len) : 0;
+
+// Only one installer runs at a time. Its synchronous child has access to
+// these three bounded streams, never to arbitrary sockets or mounted files.
+enum { TCP_STREAM=40, RANDOM_STREAM, DATA_STREAM };
+typedef struct {
+    Stream tcp;
+    char request[384];
+    size_t pending, used, capacity;
+    uint8_t *response;
+} Exchange;
+static Exchange *active;
+
+int TlsOpen(const char *path,int flags,...) {
+    if (!strcmp(path,"/ipc/tcp")) return TCP_STREAM;
+    if (!strcmp(path,"/ipc/random")) return RANDOM_STREAM;
+    if (!strcmp(path,"/ipc/data")) return DATA_STREAM;
+    return -1;
 }
-static int netWrite(BIO *bio, const char *buf, int len) {
-    return len>0 ? sendBytes(BIO_get_data(bio),(const unsigned char *)buf,len) : 0;
+_READ_WRITE_RETURN_TYPE TlsRead(int fd,void *buf,size_t n) {
+    if (!active || !n) return 0;
+    if (fd==TCP_STREAM) return receiveBytes(&active->tcp,buf,n);
+    if (fd==RANDOM_STREAM && n<=4096) return DevRandom(buf,n);
+    if (fd!=DATA_STREAM || n<active->pending) return -1;
+    size_t len=active->pending;
+    memcpy(buf,active->request,len);
+    active->pending=0;
+    return len;
 }
-static long netCtrl(BIO *bio,int op,long num,void *arg) {
-    return op==BIO_CTRL_FLUSH;
-}
-static int trust(SSL_CTX *ctx,const unsigned char *der,long len) {
-    X509 *cert=d2i_X509(NULL,&der,len);
-    if (!cert) return 0;
-    int ok=X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx),cert);
-    X509_free(cert);
-    return ok;
+_READ_WRITE_RETURN_TYPE TlsWrite(int fd,const void *buf,size_t n) {
+    if (!active || !n) return 0;
+    if (fd==TCP_STREAM) return sendBytes(&active->tcp,buf,n);
+    if (fd!=DATA_STREAM || n>=active->capacity-active->used) return -1;
+    memcpy(active->response+active->used,buf,n);
+    active->used+=n;
+    return n;
 }
 
 int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t limit, size_t *length) {
     uint32_t ip;
-    if (IpResolve(HOST, &ip)) return 0;
-    ip_addr_t addr = {lwip_htonl(ip)};
-    Stream s = { .start = sys_now(), .activity = sys_now() };
-    int ok=0,rc=0;
-    SSL_CTX *ctx=NULL;
-    SSL *ssl=NULL;
-    BIO_METHOD *method=NULL;
-    if (!OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT|OPENSSL_INIT_NO_LOAD_CONFIG,NULL)) return 0;
-    ERR_clear_error();
-    if (!RAND_status()) {
-        FsSerialPrintf("HTTPS entropy initialization failed\n");
-        goto done;
-    }
-    ctx=SSL_CTX_new(TLS_client_method());
-    if (!ctx || !SSL_CTX_set_min_proto_version(ctx,TLS1_2_VERSION) ||
-        !trust(ctx,isrg_x1,sizeof isrg_x1) || !trust(ctx,isrg_x2,sizeof isrg_x2)) goto done;
-    SSL_CTX_set_verify(ctx,SSL_VERIFY_PEER,NULL);
-    ssl=SSL_new(ctx);
-    if (!ssl || !SSL_set_tlsext_host_name(ssl,HOST) || !SSL_set1_dnsname(ssl,HOST)) goto done;
-    method=BIO_meth_new(BIO_TYPE_SOURCE_SINK|BIO_get_new_index(),"EDOS lwIP");
-    if (!method || !BIO_meth_set_read(method,netRead) ||
-        !BIO_meth_set_write(method,netWrite) || !BIO_meth_set_ctrl(method,netCtrl)) goto done;
-    BIO *io=BIO_new(method);
-    if (!io) goto done;
-    BIO_set_data(io,&s);
-    BIO_set_init(io,1);
-    SSL_set_bio(ssl,io,io);
-    s.pcb = tcp_new();
-    if (!s.pcb) goto done;
-    tcp_arg(s.pcb, &s);
-    tcp_err(s.pcb, lost);
-    tcp_recv(s.pcb, incoming);
-    if (tcp_connect(s.pcb,&addr,443,connected)!=ERR_OK) goto done;
-    while (!s.connected) if (!pump(&s)) goto done;
-    rc=SSL_connect(ssl);
-    if (rc!=1 || SSL_get_verify_result(ssl)!=X509_V_OK) goto done;
-    char request[384];
-    int n = snprintf(request, sizeof(request),
-        "GET /%s/tar.gz/%s HTTP/1.1\r\nHost: " HOST "\r\nUser-Agent: EFI64-DOS\r\nConnection: close\r\n\r\n", repo, revision);
-    if (n <= 0 || n >= (int)sizeof(request) ||
-        SSL_write(ssl, request, n) != n) goto done;
-    size_t used = 0;
-    while (used < limit - 1) {
-        rc = SSL_read(ssl, data + used, limit - used - 1);
-        if (rc<=0) {
-            if (SSL_get_error(ssl,rc)==SSL_ERROR_ZERO_RETURN) break;
-            goto done;
-        }
-        used += rc;
-    }
-    data[used] = 0;
-    ok = body(data, used, length);
+    if (active || !limit || IpResolve(HOST,&ip)) return 0;
+    Exchange x={.response=data,.capacity=limit};
+    int n=snprintf(x.request,sizeof x.request,
+        "GET /%s/tar.gz/%s HTTP/1.1\r\nHost: " HOST "\r\nUser-Agent: EFI64-DOS\r\nConnection: close\r\n\r\n",repo,revision);
+    if (n<=0 || n>=(int)sizeof x.request) return 0;
+    x.pending=n;
+    ip_addr_t addr={lwip_htonl(ip)};
+    Stream *s=&x.tcp;
+    s->start=s->activity=sys_now();
+    s->pcb=tcp_new();
+    if (!s->pcb) return 0;
+    int ok=0;
+    tcp_arg(s->pcb,s);
+    tcp_err(s->pcb,lost);
+    tcp_recv(s->pcb,incoming);
+    if (tcp_connect(s->pcb,&addr,443,connected)!=ERR_OK) goto done;
+    while (!s->connected) if (!pump(s)) goto done;
+    active=&x;
+    int rc=RunTlsFilter(HOST);
+    active=NULL;
+    data[x.used]=0;
+    ok=!rc && body(data,x.used,length);
+    FsSerialPrintf("HTTPS %s service exit %d bytes %u HTTP %d\n",repo,rc,(unsigned)x.used,ok);
 done:
-    FsSerialPrintf("OpenSSL HTTPS %s status %d rc %x verify %x\n", repo, ok,
-                   (unsigned)ERR_peek_last_error(),ssl?(unsigned)SSL_get_verify_result(ssl):0);
-    if (s.pcb) {
-        tcp_arg(s.pcb, NULL);
-        tcp_err(s.pcb, NULL);
-        tcp_recv(s.pcb, NULL);
-        tcp_abort(s.pcb);
+    if (s->pcb) {
+        tcp_arg(s->pcb,NULL);
+        tcp_err(s->pcb,NULL);
+        tcp_recv(s->pcb,NULL);
+        tcp_abort(s->pcb);
     }
-    if (s.incoming) pbuf_free(s.incoming);
-    SSL_free(ssl);
-    BIO_meth_free(method);
-    SSL_CTX_free(ctx);
+    if (s->incoming) pbuf_free(s->incoming);
     return ok;
 }

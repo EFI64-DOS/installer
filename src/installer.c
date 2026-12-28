@@ -698,7 +698,21 @@ static int chooseFiles(Source *src, int features) {
         if (!strcmp(items[i].path, "/usr/bin/SETUP.EXE")) hasSetup = 1;
     }
     if (!hasBusyBox || !hasSetup || !hasInit) return 0;
+    int tls=-1;
+    for (unsigned i=0;i<count;i++) {
+        if (!strcmp(items[i].path,"/bin/OPENSSL.EXE") || !strcmp(items[i].path,"/bin/MBEDTLS.EXE")) {
+            if (tls>=0) return 0;
+            tls=i;
+        }
+    }
+    if (!features && tls>=0 && !strcmp(items[tls].path,"/bin/MBEDTLS.EXE")) {
+        items[tls].path="/bin/OPENSSL.EXE";
+        items[tls].selected=0;
+        items[tls].required=0;
+    }
     if (features) {
+        PackageProvider(tls>=0 && !strcmp(items[tls].path,"/bin/OPENSSL.EXE"));
+        tls=-1;
         unsigned n = 0;
         for (unsigned i = 0; i < count; ++i)
             if (items[i].remote) items[n++] = items[i];
@@ -732,6 +746,7 @@ static int chooseFiles(Source *src, int features) {
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
+                 (int)i==tls ? (items[i].selected ? "OpenSSL (clear to use Mbed TLS)" : "OpenSSL (Mbed TLS will be installed)") :
                  !strcmp(items[i].path, "BusyBox") ? "BusyBox (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
                  items[i].installed ? "On disk" : items[i].remote ? "GitHub + compile" : "Setup media");
         dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
@@ -748,6 +763,17 @@ static int chooseFiles(Source *src, int features) {
                 items[server].selected=items[desktop].selected=items[cursor].selected;
             if (!features && java >= 0 && ((int)cursor == java || (int)cursor == library))
                 items[java].selected = items[library].selected = items[cursor].selected;
+        }
+    }
+    if (!features) {
+        if (tls>=0) {
+            PackageProvider(items[tls].selected);
+            if (!items[tls].selected) items[tls].path="/bin/MBEDTLS.EXE";
+            items[tls].selected=1;
+        } else {
+            PackageProvider(0);
+            if (count==31) return 0;
+            items[count++]=(Item){"/bin/MBEDTLS.EXE",1,1,0,0};
         }
     }
     page(features ? 0 : 3, "Preparing Components", 10, "Please wait while Setup prepares the selected files.");
