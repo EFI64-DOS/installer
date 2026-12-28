@@ -18,11 +18,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+extern void *HeapTryAlloc(size_t);
 extern void FsSerialPrintf(const char *, ...);
 extern const OsClockApi NativeClock;
 
 typedef struct { const char *repo, *revision, *digest, *paths; } Archive;
-typedef struct { const char *path; int curses, freestanding; char *defines[5]; Archive parts[2]; } Package;
+typedef struct { const char *path; int curses, freestanding; char *defines[5]; Archive parts[2]; int binary; } Package;
 static const Package packages[] = {
 #include "packages.inc"
 };
@@ -43,7 +44,8 @@ typedef struct {
 } Input;
 typedef struct { Input *file; unsigned pos; } Handle;
 typedef struct {
-    uint8_t gzip[GZIP_LIMIT], tar[TAR_LIMIT];
+    uint8_t *gzip, *tar;
+    unsigned tarLimit;
     size_t used;
     Input files[MAX_FILES], compiler, provider, header, library, output;
     unsigned count;
@@ -73,6 +75,8 @@ void PackageCleanup(void) {
     free(work->provider.bytes);
     free(work->header.bytes);
     free(work->library.bytes);
+    free(work->gzip);
+    free(work->tar);
     free(work);
     work = NULL;
 }
@@ -84,7 +88,7 @@ static int unpack(const Archive *a, size_t length) {
     z.next_in = work->gzip;
     z.avail_in = length;
     z.next_out = tar;
-    z.avail_out = TAR_LIMIT - work->used;
+    z.avail_out = work->tarLimit - work->used;
     if (inflateInit2(&z, 31) != Z_OK) return 0;
     int rc = inflate(&z, Z_FINISH);
     inflateEnd(&z);
@@ -271,7 +275,34 @@ static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
     return 1;
 }
 
-int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progress)(const char *)) {
+// Only the catalog can specify a binary pair. Both names, lengths and
+// contents have already passed the same SHA-256 lock as source packages.
+static int gccPair(PackageFile *out) {
+    if (work->count != 2) return 0;
+    Input *cc = work->files, *driver = cc+1;
+    for (unsigned i=0; i<2; ++i) {
+        Input *f = work->files+i;
+        EdosExecHeader *h = (EdosExecHeader *)f->bytes;
+        if (f->size < sizeof(*h) || h->magic != EDOS_MAGIC || h->version != EDOS_VERSION ||
+            h->mem_size > EDOS_MAX_IMAGE || h->file_size > h->mem_size ||
+            h->reloc_offset != sizeof(*h)+h->file_size ||
+            h->reloc_offset + (uint64_t)h->reloc_count*8 != f->size) return 0;
+    }
+    out[1].bytes = HeapTryAlloc(driver->size);
+    if (!out[1].bytes) return 0;
+    memcpy(out[1].bytes,driver->bytes,driver->size);
+    out[1].size = driver->size;
+    strcpy(out[1].path,"/bin/GCC.EXE");
+    // Transfer the unpack buffer to the caller instead of allocating another 35 MiB.
+    memmove(work->tar,cc->bytes,cc->size);
+    out[0].bytes = work->tar;
+    work->tar = NULL;
+    out[0].size = cc->size;
+    strcpy(out[0].path,"/bin/CC1.EXE");
+    return 2;
+}
+
+int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char *)) {
     const Package *package = findPackage(path);
     if (!package) return 0;
     if (!work) {
@@ -281,25 +312,36 @@ int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progr
             if (NtpQueryHost(0, "pool.ntp.org", &sample)) return 0;
             ClockSetRealtime(sample);
         } else if (IpDhcp(0)) return 0;
-        work = malloc(sizeof(*work));
+        work = HeapTryAlloc(sizeof(*work));
         if (!work) return 0;
-        work->provider.bytes = work->compiler.bytes = work->header.bytes = work->library.bytes = NULL;
+        memset(work,0,sizeof(*work));
         if (!providerPath || !media(&work->provider,providerPath) || !media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
     }
     if (package->curses && (!media(&work->header,"C:/usr/include/curses.h") ||
                              !media(&work->library,"C:/usr/lib64/libpdcurses.a"))) return 0;
     work->count = work->used = 0;
+    unsigned limit = package->binary ? 14u<<20 : GZIP_LIMIT;
+    work->tarLimit = package->binary ? 36u<<20 : TAR_LIMIT;
+    free(work->tar);
+    free(work->gzip);
+    work->tar = NULL;
+    work->gzip = HeapTryAlloc(limit);
+    if (!work->gzip) return 0;
     char message[96];
     for (unsigned i = 0; i < 2 && package->parts[i].repo; i++) {
         const Archive *a = &package->parts[i];
         snprintf(message, sizeof(message), "Downloading %s from GitHub for %s...", a->repo, path);
         progress(message);
         size_t length;
-        if (!GithubArchive(a->repo, a->revision, work->gzip, GZIP_LIMIT, &length)) return 0;
-        progress("Checking source files against the installer SHA-256 lock...");
+        if (!GithubArchive(a->repo, a->revision, work->gzip, limit, &length)) return 0;
+        if (!work->tar) work->tar = HeapTryAlloc(work->tarLimit);
+        if (!work->tar) { progress("Insufficient memory for the unpacked package."); return 0; }
+        progress("Checking files against the installer SHA-256 lock...");
         if (!unpack(a, length)) return 0;
     }
+    if (package->binary) return gccPair(out);
+    strcpy(out->path,path);
     snprintf(message, sizeof(message), "Compiling %s in RAM with TinyCC...", path);
     progress(message);
-    return compile(package, bytes, size);
+    return compile(package, &out->bytes, &out->size);
 }

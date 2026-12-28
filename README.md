@@ -20,7 +20,7 @@ medium and pressing **R** to restart.
 
 ## System directories
 
-Every fresh installation creates `/usr/bin`, the `include`, `lib` and `lib64` directories under both `/usr` and `/usr/local`, `/bin` and an empty `/tmp` mount point on EFS. The kernel mounts a fresh RAM-only filesystem at `/tmp` on each boot. The image builder always includes the kernel, the required BusyBox and runit groups and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel, shell, runit executables and /etc scripts before booting this version.
+Every fresh installation creates `/usr/bin`, the `include`, `lib` and `lib64` directories under both `/usr` and `/usr/local`, `/bin` and an empty `/tmp` mount point on EFS. The kernel mounts a fresh RAM-only filesystem at `/tmp` on each boot. The image builder always includes the kernel, the required Userland and runit groups and `/usr/bin/SETUP.EXE`. Setup installs Bash as sh.exe and bash.exe, the commands from gnu/coreutils/commands.txt and system/utils/tools/commands.txt in `/bin`. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel, shell, runit executables and /etc scripts before booting this version.
 
 ## Blank disks
 
@@ -104,11 +104,20 @@ The installed manifest keeps downloads available. Games require separate data.
 
 Setup always installs `/etc/ssl/certs/ca-certificates.crt`. The build needs the [ca-certificates checkout](https://github.com/EFI64-DOS/system#clone-the-workspace) alongside this repository. Only public certificates present in TLS_ROOTS are installed. Both providers read the file through `/ipc/ca`.
 
-Select `/usr/bin/WGET.EXE` to fetch the [GNU Wget HTTPS subset](https://github.com/EFI64-DOS/wget). Its recipe uses `freestanding: true` to pass `-nostdlib` to guest TinyCC. The port supplies its own entry point and uses TLS IPC. The EFI64-DOS SDK runtime is now MIT-licensed. The required BusyBox applet remains at `/bin/wget.exe`.
+The GNU Wget HTTPS subset ships as `/bin/wget.exe` with the required userland.
+
+## Optional GCC
+
+Select **GCC 17 C compiler** during installation or in Add Features. Setup
+downloads a pinned archive from EFI64-DOS/gnu and checks the SHA-256 lock
+and EDOS headers before writing CC1.EXE and GCC.EXE to /bin. The two files
+use about 35 MiB. TinyCC remains installed for assembly and linking. If an
+installation was interrupted, rerun Setup to add any missing file. Existing
+files must match the pinned bytes before Setup reuses them.
 
 ## Add features after installation
 
-Boot the installed disk and run `setup` or `setup.exe` from any directory. BusyBox resolves the EDOS client through PATH. The kernel checks the executable path before opening the feature picker. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
+Boot the installed disk and run `setup` or `setup.exe` from any directory. Bash resolves the EDOS client through PATH. The kernel checks the executable path before opening the feature picker. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
 
 To update a recipe, review the corresponding checkout and run
 `python3 system/tools/packages.py --pin MAKE.EXE 0 pdpmake` from the workspace, review the generated

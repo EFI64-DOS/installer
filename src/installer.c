@@ -7,6 +7,7 @@
 #include "gpt.h"
 #include <zlib.h>
 #include "fs.h"
+#include "heap.h"
 #include "efs.h"
 #include "os_api.h"
 #include "keyboard.h"
@@ -546,27 +547,20 @@ void RunSetup(void) {
     runSetup(0, 1);
 }
 
-typedef struct {
-    char path[256];
-    UINT8 *bytes;
-    UINT32 size;
-} File;
+typedef PackageFile File;
 
-static const char *const busyboxFiles[] = {
-    "/bin/busybox.exe",
-#define APPLET(name, fn) "/bin/" name ".exe",
-#include "busybox_applets.def"
-#undef APPLET
+static const char *const userlandFiles[] = {
+#include "userland.inc"
 };
 static const char *const initFiles[] = {
 #include "init_files.inc"
 };
 enum { INIT_COUNT = sizeof initFiles / sizeof *initFiles };
-enum { BUSYBOX_COUNT = sizeof busyboxFiles / sizeof *busyboxFiles };
+enum { USERLAND_COUNT = sizeof userlandFiles / sizeof *userlandFiles };
 
 typedef struct {
     UINT8 *esp;
-    File files[40 + 3 + BUSYBOX_COUNT + INIT_COUNT];
+    File files[40 + 4 + USERLAND_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
 
@@ -658,7 +652,7 @@ static int chooseFiles(Source *src, int features) {
             mode = path[0];
             path += 2;
         }
-        int bundle = !strcmp(path, "BusyBox") || !strcmp(path,"runit");
+        int bundle = !strcmp(path, "Userland") || !strcmp(path,"runit");
         if ((!count && mode != '!') || (bundle ? (!count || mode != '!') : !validPath(path)))
             return 0;
         for (unsigned i = 0; i < count; i++)
@@ -671,6 +665,8 @@ static int chooseFiles(Source *src, int features) {
             FsDirEntry entry;
             strcpy(target + 2, path);
             installed = FsFindPath((const CHAR8 *)target, &entry);
+            if (!strcmp(path,"/bin/GCC.EXE"))
+                installed = installed && FsFindPath((const CHAR8 *)"C:/bin/CC1.EXE",&entry);
         }
         items[count++] = (Item){path, mode == '!', mode == '!' || mode == '+' || installed,
                                 mode == '@', installed};
@@ -690,14 +686,14 @@ static int chooseFiles(Source *src, int features) {
         items[java].selected = items[library].selected =
             items[java].required || items[java].selected;
     }
-    int hasInit = 0, hasBusyBox = 0, hasSetup = 0;
+    int hasInit = 0, hasUserland = 0, hasSetup = 0;
     for (unsigned i = 0; i < count; ++i) {
         if (!items[i].required) continue;
         if (!strcmp(items[i].path, "runit")) hasInit=1;
-        if (!strcmp(items[i].path, "BusyBox")) hasBusyBox = 1;
+        if (!strcmp(items[i].path, "Userland")) hasUserland = 1;
         if (!strcmp(items[i].path, "/usr/bin/SETUP.EXE")) hasSetup = 1;
     }
-    if (!hasBusyBox || !hasSetup || !hasInit) return 0;
+    if (!hasUserland || !hasSetup || !hasInit) return 0;
     int tls=-1;
     for (unsigned i=0;i<count;i++) {
         if (!strcmp(items[i].path,"/bin/OPENSSL.EXE") || !strcmp(items[i].path,"/bin/MBEDTLS.EXE")) {
@@ -747,8 +743,9 @@ static int chooseFiles(Source *src, int features) {
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
                  (int)i==tls ? (items[i].selected ? "OpenSSL (clear to use Mbed TLS)" : "OpenSSL (Mbed TLS will be installed)") :
-                 !strcmp(items[i].path, "BusyBox") ? "BusyBox (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
-                 items[i].installed ? "On disk" : items[i].remote ? "GitHub + compile" : "Setup media");
+                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C compiler (35 MiB, uses TinyCC)" :
+                 !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
+                 items[i].installed ? "On disk" : !strcmp(items[i].path,"/bin/GCC.EXE") ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
         dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
         if (items[cursor].remote)
             dialogLine(17, PANEL, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
@@ -783,26 +780,26 @@ static int chooseFiles(Source *src, int features) {
     for (unsigned i = 0; i < count; i++) {
         if (features && (!items[i].selected || items[i].installed)) continue;
         if (!items[i].selected && !items[i].remote) continue;
-        if (!strcmp(items[i].path, "BusyBox")) {
-            for (unsigned j = 0; j < BUSYBOX_COUNT; j++)
-                if (!addFile(src, busyboxFiles[j])) return 0;
+        if (!strcmp(items[i].path, "Userland")) {
+            for (unsigned j = 0; j < USERLAND_COUNT; j++)
+                if (!addFile(src, userlandFiles[j])) return 0;
         } else if (!strcmp(items[i].path,"runit")) {
             for (unsigned j=0;j<INIT_COUNT;j++)
                 if (!addFile(src,initFiles[j])) return 0;
         } else if (items[i].selected && items[i].remote && !items[i].installed) {
             File *file = &src->files[src->count];
-            if (!PackageBuild(items[i].path, &file->bytes, &file->size, progress))
-                return -2;
-            strcpy(file->path, items[i].path);
-            src->count++;
+            if (src->count+2 > sizeof src->files / sizeof *src->files) return 0;
+            int added = PackageBuild(items[i].path, file, progress);
+            if (!added) return -2;
+            src->count += added;
         } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
         if (features) continue;
         if (!strcmp(items[i].path,"/bin/TCC.EXE") &&
             !addFile(src,"/usr/share/SDK-LICENSE.txt")) return 0;
         if (!strcmp(items[i].path,"/bin/OPENSSL.EXE") &&
-            (!addFile(src,"/usr/lib64/libcrypto.so") || !addFile(src,"/usr/lib64/libssl.so"))) return 0;
+            (!addFile(src,"/usr/lib64/libcrypto.dynll") || !addFile(src,"/usr/lib64/libssl.dynll"))) return 0;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
-                         (!strcmp(items[i].path, "BusyBox") || !strcmp(items[i].path,"runit")) ? "! " : items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
+                         (!strcmp(items[i].path, "Userland") || !strcmp(items[i].path,"runit")) ? "! " : items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
         if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
         used += n;
     }
@@ -820,13 +817,22 @@ static int chooseFiles(Source *src, int features) {
 static int addFeature(const File *file) {
     CHAR8 temp[32], target[256] = "C:";
     FsDirEntry entry;
-    if (!PackageKnown(file->path)) return 0;
+    if (!PackageKnown(file->path) && strcmp(file->path,"/bin/CC1.EXE")) return 0;
     strcpy((char *)target + 2, file->path);
-    if (FsFindPath(target, &entry)) return 0;
+    if (FsFindPath(target, &entry)) {
+        // A previous interruption may have left the verified backend in place.
+        if (strcmp(file->path,"/bin/CC1.EXE") && strcmp(file->path,"/bin/GCC.EXE")) return 0;
+        if (entry.IsDirectory || entry.FileSize!=file->size || entry.uid || (entry.permissions&0022)) return 0;
+        UINT8 *data=HeapTryAlloc(file->size);
+        if (!data) return 0;
+        int same=FsReadFile(&entry,data,file->size)==file->size && !memcmp(data,file->bytes,file->size);
+        free(data);
+        return same;
+    }
     for (unsigned i = 0; i < 100; ++i) {
         snprintf((char *)temp, sizeof temp, "C:/SETUP%u.TMP", i);
         if (FsFindPath(temp, &entry)) continue;
-        if (!FsCreatePath(temp, 0, &entry)) return 0;
+        if (!FsCreateMode(temp, 0, &entry, 0755)) return 0;
         if (!FsWriteFile(&entry, file->bytes, file->size) || !FsFlushWrites() ||
             !FsRenamePath(temp, target)) {
             FsDeletePath(temp);

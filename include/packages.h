@@ -2,6 +2,11 @@
 #pragma once
 #include <stdint.h>
 int PackageKnown(const char *path);
-int PackageBuild(const char *path, uint8_t **bytes, uint32_t *size, void (*progress)(const char *));
+typedef struct {
+    char path[256];
+    uint8_t *bytes;
+    uint32_t size;
+} PackageFile;
+int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char *));
 void PackageCleanup(void);
 void PackageProvider(int openssl);
