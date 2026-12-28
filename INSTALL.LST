@@ -2,6 +2,10 @@
 # ? permits the build to omit a file absent from this media configuration.
 ?+ /AUTOEXEC.BAT
 + /classpath.jar
+?+ /bin/DMESG.EXE
+?+ /bin/LOGIN.EXE
+?+ /bin/PASSWD.EXE
+?+ /bin/SU.EXE
 ?+ /bin/HELLO.EXE
 ?+ /bin/SKETCH.EXE
 ?+ /bin/CURSES.EXE
