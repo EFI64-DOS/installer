@@ -558,11 +558,15 @@ static const char *const busyboxFiles[] = {
 #include "busybox_applets.def"
 #undef APPLET
 };
+static const char *const initFiles[] = {
+#include "init_files.inc"
+};
+enum { INIT_COUNT = sizeof initFiles / sizeof *initFiles };
 enum { BUSYBOX_COUNT = sizeof busyboxFiles / sizeof *busyboxFiles };
 
 typedef struct {
     UINT8 *esp;
-    File files[31 + BUSYBOX_COUNT];
+    File files[31 + BUSYBOX_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
 
@@ -654,7 +658,7 @@ static int chooseFiles(Source *src, int features) {
             mode = path[0];
             path += 2;
         }
-        int bundle = !strcmp(path, "BusyBox");
+        int bundle = !strcmp(path, "BusyBox") || !strcmp(path,"runit");
         if ((!count && mode != '!') || (bundle ? (!count || mode != '!') : !validPath(path)))
             return 0;
         for (unsigned i = 0; i < count; i++)
@@ -674,13 +678,26 @@ static int chooseFiles(Source *src, int features) {
     if (!count)
         return 0;
 
-    int hasBusyBox = 0, hasSetup = 0;
+    int java = -1, library = -1;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!strcmp(items[i].path, "/bin/JAVA.EXE")) java = i;
+        if (!strcmp(items[i].path, "/classpath.jar")) library = i;
+    }
+    if (java >= 0 && library < 0) return 0;
+    if (java >= 0 && !features) {
+        items[java].required = items[library].required =
+            items[java].required || items[library].required;
+        items[java].selected = items[library].selected =
+            items[java].required || items[java].selected;
+    }
+    int hasInit = 0, hasBusyBox = 0, hasSetup = 0;
     for (unsigned i = 0; i < count; ++i) {
         if (!items[i].required) continue;
+        if (!strcmp(items[i].path, "runit")) hasInit=1;
         if (!strcmp(items[i].path, "BusyBox")) hasBusyBox = 1;
         if (!strcmp(items[i].path, "/usr/bin/SETUP.EXE")) hasSetup = 1;
     }
-    if (!hasBusyBox || !hasSetup) return 0;
+    if (!hasBusyBox || !hasSetup || !hasInit) return 0;
     if (features) {
         unsigned n = 0;
         for (unsigned i = 0; i < count; ++i)
@@ -689,6 +706,19 @@ static int chooseFiles(Source *src, int features) {
         if (!count) {
             notice("This installation has no downloads in INSTALL.LST.");
             return -1;
+        }
+    }
+    // GUI.EXE always starts EXPLORER.EXE. Keep their selection in sync.
+    int server=-1,desktop=-1;
+    if (!features) {
+        for (unsigned i=0;i<count;i++) {
+            if (!strcmp(items[i].path,"/bin/GUI.EXE")) server=i;
+            if (!strcmp(items[i].path,"/bin/EXPLORER.EXE")) desktop=i;
+        }
+        if ((server<0)!=(desktop<0)) return 0;
+        if (server>=0) {
+            items[desktop].required=items[server].required=items[desktop].required || items[server].required;
+            items[desktop].selected=items[server].selected=items[server].required || items[server].selected;
         }
     }
     unsigned cursor = 0;
@@ -702,7 +732,7 @@ static int chooseFiles(Source *src, int features) {
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
-                 !strcmp(items[i].path, "BusyBox") ? "BusyBox (required)" : items[i].path,
+                 !strcmp(items[i].path, "BusyBox") ? "BusyBox (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
                  items[i].installed ? "On disk" : items[i].remote ? "GitHub + compile" : "Setup media");
         dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
         if (items[cursor].remote)
@@ -712,8 +742,13 @@ static int chooseFiles(Source *src, int features) {
         if (c == '\n' || c == '\r' || c == KEY_ENTER) break;
         if ((c == 'j' || c == KEY_DOWN) && cursor + 1 < count) cursor++;
         if ((c == 'k' || c == KEY_UP) && cursor) cursor--;
-        if (c == ' ' && !items[cursor].required && !(features && items[cursor].installed))
+        if (c == ' ' && !items[cursor].required && !(features && items[cursor].installed)) {
             items[cursor].selected = !items[cursor].selected;
+            if (server>=0 && ((int)cursor==server || (int)cursor==desktop))
+                items[server].selected=items[desktop].selected=items[cursor].selected;
+            if (!features && java >= 0 && ((int)cursor == java || (int)cursor == library))
+                items[java].selected = items[library].selected = items[cursor].selected;
+        }
     }
     page(features ? 0 : 3, "Preparing Components", 10, "Please wait while Setup prepares the selected files.");
     dialogLine(2, PANEL, "Setup is preparing the selected files in memory.");
@@ -725,6 +760,9 @@ static int chooseFiles(Source *src, int features) {
         if (!strcmp(items[i].path, "BusyBox")) {
             for (unsigned j = 0; j < BUSYBOX_COUNT; j++)
                 if (!addFile(src, busyboxFiles[j])) return 0;
+        } else if (!strcmp(items[i].path,"runit")) {
+            for (unsigned j=0;j<INIT_COUNT;j++)
+                if (!addFile(src,initFiles[j])) return 0;
         } else if (items[i].selected && items[i].remote && !items[i].installed) {
             File *file = &src->files[src->count];
             if (!PackageBuild(items[i].path, &file->bytes, &file->size, progress))
@@ -734,7 +772,7 @@ static int chooseFiles(Source *src, int features) {
         } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
         if (features) continue;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
-                         !strcmp(items[i].path, "BusyBox") ? "! " : items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
+                         (!strcmp(items[i].path, "BusyBox") || !strcmp(items[i].path,"runit")) ? "! " : items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
         if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
         used += n;
     }
@@ -841,7 +879,7 @@ static int installedMenu(UINT8 *esp) {
         for (int pass = 0; pass < 2; ++pass) {
             unsigned cluster = first;
             for (unsigned off = 0; off < size; off += CLUSTER) {
-                if (cluster < 2 || cluster-2 >= (ESP_SIZE-DATA)/2) return 0;
+                if (cluster < 2 || cluster-2 >= (wordAt(esp+19)-DATA)/2) return 0;
                 UINT8 *block = esp + DATA*512 + (cluster-2)*CLUSTER;
                 unsigned n = size-off < CLUSTER ? size-off : CLUSTER;
                 if (pass) memcpy(block, xml+off, n);
@@ -868,23 +906,33 @@ static int prepare(Target *t, Source *src) {
         return 0;
 
     progress("Reading firmware loader and boot menu...");
-    src->esp = malloc(ESP_SIZE * 512);
-    if (!src->esp)
-        return 0;
-    for (unsigned i = 0; i < ESP_SIZE; i += CHUNK) {
-        if (!FsReadEsp(i, CHUNK, src->esp + i * 512))
-            return 0;
-        if ((i + CHUNK) % MIB == 0) meter("MiB read", (i+CHUNK)/MIB, ESP_SIZE/MIB);
-    }
+    // El Torito media use a smaller FAT16 volume to leave room for EFS.
+    // Both profiles reserve the same FAT and root directory sectors.
+    src->esp = calloc(ESP_SIZE, 512);
     UINT8 *vbr = src->esp;
+    if (!vbr || !FsReadEsp(0, CHUNK, vbr)) return 0;
+    unsigned sourceSize = wordAt(vbr + 19);
+    UINT32 efsOffset;
+    memcpy(&efsOffset, vbr + 450, sizeof efsOffset);
+    if ((sourceSize != ESP_SIZE && sourceSize != 6 * MIB) || efsOffset != sourceSize)
+        return 0;
+    for (unsigned i = CHUNK; i < sourceSize; i += CHUNK) {
+        if (!FsReadEsp(i, CHUNK, vbr + i * 512))
+            return 0;
+        if ((i + CHUNK) % MIB == 0) meter("MiB read", (i+CHUNK)/MIB, sourceSize/MIB);
+    }
     if (memcmp(vbr + 432, "EFI64VB1", 8) ||
         memcmp(vbr + 510,
                "\x55\xaa"
                "E64S",
                6) ||
-        memcmp(vbr + 446, "EFS1", 4) || vbr[19] != 0 || vbr[20] != 128)
+        memcmp(vbr + 446, "EFS1", 4))
         return 0;
     if (!installedMenu(vbr)) return 0;
+    UINT16 targetSize = ESP_SIZE;
+    efsOffset = ESP_SIZE;
+    memcpy(vbr + 19, &targetSize, sizeof targetSize);
+    memcpy(vbr + 450, &efsOffset, sizeof efsOffset);
     if (!t->gpt) {
         // The VBR and MBR share their first stage, with bytes 3..89 reserved
         // for the FAT BPB. Preserve the target disk signature and other slots.

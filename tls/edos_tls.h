@@ -17,6 +17,7 @@
 #define MBEDTLS_ECP_NIST_OPTIM
 #define MBEDTLS_GCM_C
 #define MBEDTLS_MD_C
+#define MBEDTLS_PKCS5_C
 #define MBEDTLS_OID_C
 #define MBEDTLS_PK_C
 #define MBEDTLS_PK_PARSE_C

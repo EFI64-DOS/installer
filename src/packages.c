@@ -9,7 +9,7 @@
 #include "ntp.h"
 #include "clock.h"
 #include "ip_stack.h"
-#include "mbedtls/sha256.h"
+#include <openssl/evp.h>
 #include <zlib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -90,45 +90,48 @@ static int unpack(const Archive *a, size_t length) {
     if (rc != Z_STREAM_END) return 0;
     work->used += z.total_out;
     uint8_t *end = tar + z.total_out;
-    mbedtls_sha256_context hash;
-    mbedtls_sha256_init(&hash);
-    if (mbedtls_sha256_starts(&hash, 0)) return 0;
+    EVP_MD_CTX *hash=EVP_MD_CTX_new();
+    if (!hash) return 0;
+    if (!EVP_DigestInit_ex(hash,EVP_sha256(),NULL)) goto bad_digest;
     for (const char *name = a->paths; *name;) {
         const char *space = strchr(name, ' ');
-        if (!space || work->count >= MAX_FILES) return 0;
+        if (!space || work->count >= MAX_FILES) goto bad_digest;
         size_t n = space - name;
         Input *file = &work->files[work->count++];
         file->bytes = NULL;
         for (uint8_t *p = tar; end - p >= 512 && *p;) {
-            if (p[135] || !memchr(p, 0, 100)) return 0;
+            if (p[135] || !memchr(p, 0, 100)) goto bad_digest;
             unsigned long size = strtoul((char *)p + 124, NULL, 8);
-            if (size > (size_t)(end - p - 512)) return 0;
+            if (size > (size_t)(end - p - 512)) goto bad_digest;
             size_t padded = (size + 511) & ~(size_t)511;
-            if (padded > (size_t)(end - p - 512)) return 0;
+            if (padded > (size_t)(end - p - 512)) goto bad_digest;
             char *rel = strchr((char *)p, '/');
             if (rel && (p[156] == '0' || !p[156]) && strlen(++rel) == n && !memcmp(name, rel, n)) {
                 const char *base = strrchr(rel, '/');
                 strcpy(file->name, base ? base + 1 : rel);
                 file->bytes = p + 512;
                 file->size = size;
-                if (mbedtls_sha256_update(&hash, (uint8_t *)rel, n+1) ||
-                    mbedtls_sha256_update(&hash, (uint8_t *)&file->size, 4) ||
-                    mbedtls_sha256_update(&hash, file->bytes, file->size)) return 0;
+                if (!EVP_DigestUpdate(hash, (uint8_t *)rel, n+1) ||
+                    !EVP_DigestUpdate(hash, (uint8_t *)&file->size, 4) ||
+                    !EVP_DigestUpdate(hash, file->bytes, file->size)) goto bad_digest;
                 break;
             }
             p += 512 + padded;
         }
-        if (!file->bytes) return 0;
+        if (!file->bytes) goto bad_digest;
         name = space + 1;
     }
     uint8_t digest[32];
-    if (mbedtls_sha256_finish(&hash, digest)) return 0;
-    mbedtls_sha256_free(&hash);
+    if (!EVP_DigestFinal_ex(hash,digest,NULL)) goto bad_digest;
+    EVP_MD_CTX_free(hash);
     const char *hex = "0123456789abcdef";
     for (int i = 0; i < 32; i++)
         if (a->digest[2*i] != hex[digest[i] >> 4] || a->digest[2*i+1] != hex[digest[i] & 15])
             return 0;
     return 1;
+bad_digest:
+    EVP_MD_CTX_free(hash);
+    return 0;
 }
 
 static int fail(int code) { errno = code; return -1; }

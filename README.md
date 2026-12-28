@@ -20,7 +20,7 @@ medium and pressing **R** to restart.
 
 ## System directories
 
-Every fresh installation creates `/tmp`, `/usr/bin`, `/usr/include` and `/bin` on EFS. The image builder always includes the kernel, the required BusyBox group and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel and shell before booting this version.
+Every fresh installation creates `/usr/bin`, `/usr/include`, `/bin` and an empty `/tmp` mount point on EFS. The kernel mounts a fresh RAM-only filesystem at `/tmp` on each boot. The image builder always includes the kernel, the required BusyBox and runit groups and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel, shell, runit executables and /etc scripts before booting this version.
 
 ## Blank disks
 
@@ -52,7 +52,7 @@ sectors from the end. Hybrid MBRs, bad checksums and overlaps stop installation.
    a slot from the plan and makes its space available for reuse.
 3. Press **I** on the new region or an existing partition you can erase.
    This replaces its contents with a dedicated 16 MiB ESP and an EFS volume.
-   Allow at least 24 MiB and one additional free slot. Selecting a recognized
+   Allow at least 24 MiB and one additional free slot. Reserve 48 MiB or more for the full media profile with Java. Selecting either Java runtime file toggles both. Selecting a recognized
    EFI64-DOS EFS pair reformats both volumes. Other ESPs are left alone unless
    explicitly deleted. Whole-disk replacement is disabled on existing GPT.
 4. Review the disk, slot numbers, LBAs and removals. **Q** discards the plan.
@@ -66,7 +66,7 @@ Edit [INSTALL.LST](INSTALL.LST) or pass a separate profile to CMake. Each line s
 
 | Entry | Result |
 | --- | --- |
-| `! /AUTOEXEC.BAT` | Required on every installation |
+| `! /bin/LOGIN.EXE` | Required on every installation |
 | `+ /bin/TCC.EXE` | Selected by default |
 | `- /DEMO.C` | Offered but initially unchecked |
 | `?+ /bin/DOOM.EXE` | Selected when present on the source medium |
@@ -94,7 +94,7 @@ The workspace target `installer-iso` reads the [system catalog](https://github.c
 Leave GitHub entries unchecked for an offline install.
 
 With a selection, the guest obtains a DHCP lease, resolves names, sets UTC
-from pool.ntp.org and connects to codeload.github.com over TLS 1.2 using
+from pool.ntp.org and connects to codeload.github.com with OpenSSL over TLS 1.2 or later using
 ISRG X1/X2 trust anchors. Provide RDRAND, DNS, UDP 123 and HTTPS access.
 The installer checks the ordered source paths, lengths and bytes against
 pinned SHA-256 hashes before compiling in RAM. Download or build failure

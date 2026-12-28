@@ -1,11 +1,19 @@
 # The image builder always inserts the configured kernel first.
 # ? permits the build to omit a file absent from this media configuration.
-?+ /AUTOEXEC.BAT
++ /bin/JAVA.EXE
 + /classpath.jar
 ?+ /bin/DMESG.EXE
-?+ /bin/LOGIN.EXE
+! /bin/LOGIN.EXE
 ?+ /bin/PASSWD.EXE
 ?+ /bin/SU.EXE
+?+ /bin/CHPASSWD.EXE
+?+ /bin/USERADD.EXE
+?+ /bin/CHAGE.EXE
+?+ /bin/GUI.EXE
+?+ /bin/EXPLORER.EXE
+?+ /bin/NOTES.EXE
+?+ /bin/TASKMGR.EXE
+?+ /usr/share/Chicago95.icn
 ?+ /bin/HELLO.EXE
 ?+ /bin/SKETCH.EXE
 ?+ /bin/CURSES.EXE
