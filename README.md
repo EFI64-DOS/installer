@@ -1,6 +1,6 @@
 # EFI64-DOS installer
 
-This component builds into the kernel so the installer can access the disk drivers. The menu and the shell command `install` both start the same PDCursesMod interface. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
+This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the PDCursesMod disk installer. Setup removes this entry from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
 
 ## Using Setup
 
@@ -17,6 +17,10 @@ confirmation and press **Enter** to proceed, or press **Q** to cancel.
 The progress bar tracks each operation separately, including files copied
 and MiB verified. Wait for **Setup Complete** before removing the installation
 medium and pressing **R** to restart.
+
+## System directories
+
+Every fresh installation creates `/tmp`, `/usr/bin`, `/usr/include` and `/bin` on EFS. The image builder always includes the kernel, the required BusyBox group and `/usr/bin/SETUP.EXE`. Setup copies every enabled BusyBox executable to `/bin` together. Omit these system entries from custom profiles. Existing installations need the matching kernel and shell before booting this version.
 
 ## Blank disks
 
@@ -99,7 +103,7 @@ The installed manifest keeps downloads available. Games require separate data.
 
 ## Add features after installation
 
-Boot the installed disk, run `setup`, select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
+Boot the installed disk and run `setup` or `setup.exe` from any directory. BusyBox resolves the EDOS client through PATH. The kernel checks the executable path before opening the feature picker. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
 
 To update a recipe, review the corresponding checkout and run
 `python3 system/tools/packages.py --pin MAKE.EXE 0 pdpmake` from the workspace, review the generated

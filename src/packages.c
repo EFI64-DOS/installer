@@ -5,6 +5,7 @@
 #include "download.h"
 #include "os_api.h"
 #include "edos.h"
+#include "user.h"
 #include "ntp.h"
 #include "clock.h"
 #include "ip_stack.h"
@@ -18,7 +19,6 @@
 #include <stdlib.h>
 
 extern void FsSerialPrintf(const char *, ...);
-extern int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *);
 extern const OsClockApi NativeClock;
 
 typedef struct { const char *repo, *revision, *digest, *paths; } Archive;
@@ -231,7 +231,7 @@ static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
     work->output.size = 0;
     work->output.bytes = malloc(OUTPUT_LIMIT);
     if (!work->output.bytes) return 0;
-    int rc = ExecEdosProgram(work->compiler.bytes, work->compiler.size, args, &compilerApi);
+    int rc = ExecEdosProgram(work->compiler.bytes, work->compiler.size, args, &compilerApi, NULL);
     EdosExecHeader *h = (EdosExecHeader *)work->output.bytes;
     if (rc || work->output.size < sizeof(*h) || h->magic != EDOS_MAGIC ||
         h->version != EDOS_VERSION || h->reloc_offset > work->output.size ||

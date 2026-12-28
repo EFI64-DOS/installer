@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Built into the kernel. The userland API never exposes raw disk writes.
 #include "installer.h"
+#include <strings.h>
 #include "packages.h"
 #include "disk_controller.h"
 #include "gpt.h"
@@ -14,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <curses.h>
+#define BLCFG_PARSER_ONLY
+#include "blcfg.h"
 
 int InstallerActive;
 extern OsFramebuffer ConsoleFramebuffer(void);
@@ -540,10 +543,6 @@ static void runSetup(int uefi, int features) {
 void RunInstaller(int uefi) { runSetup(uefi, 0); }
 
 void RunSetup(void) {
-    if (FsSystemDisk() < 0 || !FsIsEfs(2)) {
-        printf("Boot the installed EFS system to add features. Use install for disk setup.\n");
-        return;
-    }
     runSetup(0, 1);
 }
 
@@ -553,9 +552,17 @@ typedef struct {
     UINT32 size;
 } File;
 
+static const char *const busyboxFiles[] = {
+    "/bin/busybox.exe",
+#define APPLET(name, fn) "/bin/" name ".exe",
+#include "busybox_applets.def"
+#undef APPLET
+};
+enum { BUSYBOX_COUNT = sizeof busyboxFiles / sizeof *busyboxFiles };
+
 typedef struct {
     UINT8 *esp;
-    File files[32];
+    File files[31 + BUSYBOX_COUNT];
     unsigned count;
 } Source;
 
@@ -580,7 +587,7 @@ static void meter(const char *units, unsigned done, unsigned total) {
 // Snapshot all inputs before formatting. Only the manifest's system files
 // are installed, never private files added to C: after boot.
 static int addFile(Source *src, const char *path) {
-    if (src->count == 32 || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
+    if (src->count >= sizeof src->files / sizeof *src->files || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
         strchr(path, ':') || strstr(path, "//") || strstr(path, "/./") || strstr(path, "/../"))
         return 0;
     FsDirEntry entry;
@@ -647,7 +654,8 @@ static int chooseFiles(Source *src, int features) {
             mode = path[0];
             path += 2;
         }
-        if ((!count && mode != '!') || !validPath(path))
+        int bundle = !strcmp(path, "BusyBox");
+        if ((!count && mode != '!') || (bundle ? (!count || mode != '!') : !validPath(path)))
             return 0;
         for (unsigned i = 0; i < count; i++)
             if (!strcmp(items[i].path, path))
@@ -666,6 +674,13 @@ static int chooseFiles(Source *src, int features) {
     if (!count)
         return 0;
 
+    int hasBusyBox = 0, hasSetup = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!items[i].required) continue;
+        if (!strcmp(items[i].path, "BusyBox")) hasBusyBox = 1;
+        if (!strcmp(items[i].path, "/usr/bin/SETUP.EXE")) hasSetup = 1;
+    }
+    if (!hasBusyBox || !hasSetup) return 0;
     if (features) {
         unsigned n = 0;
         for (unsigned i = 0; i < count; ++i)
@@ -682,13 +697,14 @@ static int chooseFiles(Source *src, int features) {
              "UP/DOWN or J/K = Move     SPACE = Toggle     ENTER = Continue     Q = Cancel");
         dialogLine(2, PANEL, features ? "Select downloads to add to C:. Existing files are kept." :
                    "Choose the files Setup should install. Required files are marked *.");
-        dialogLine(3, TITLE, "     File                                           Source");
+        dialogLine(3, TITLE, "     Component                                      Source");
         unsigned first = cursor / 11 * 11;
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
-                 items[i].required ? '*' : items[i].selected ? 'X' : ' ', items[i].path,
+                 items[i].required ? '*' : items[i].selected ? 'X' : ' ',
+                 !strcmp(items[i].path, "BusyBox") ? "BusyBox (required)" : items[i].path,
                  items[i].installed ? "On disk" : items[i].remote ? "GitHub + compile" : "Setup media");
-        dialogLine(16, TITLE, "File %u of %u", cursor + 1, count);
+        dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
         if (items[cursor].remote)
             dialogLine(17, PANEL, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
         int c = key();
@@ -706,7 +722,10 @@ static int chooseFiles(Source *src, int features) {
     for (unsigned i = 0; i < count; i++) {
         if (features && (!items[i].selected || items[i].installed)) continue;
         if (!items[i].selected && !items[i].remote) continue;
-        if (items[i].selected && items[i].remote && !items[i].installed) {
+        if (!strcmp(items[i].path, "BusyBox")) {
+            for (unsigned j = 0; j < BUSYBOX_COUNT; j++)
+                if (!addFile(src, busyboxFiles[j])) return 0;
+        } else if (items[i].selected && items[i].remote && !items[i].installed) {
             File *file = &src->files[src->count];
             if (!PackageBuild(items[i].path, &file->bytes, &file->size, progress))
                 return -2;
@@ -715,7 +734,7 @@ static int chooseFiles(Source *src, int features) {
         } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
         if (features) continue;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
-                         items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
+                         !strcmp(items[i].path, "BusyBox") ? "! " : items[i].remote ? "@ " : items[i].required ? "" : "+ ", items[i].path);
         if (n < 0 || (size_t)n >= sizeof(selected) - used) return 0;
         used += n;
     }
@@ -776,6 +795,68 @@ static void addFeatures(void) {
     for (unsigned i = 0; i < src.count; ++i) free(src.files[i].bytes);
 }
 
+// Remove whole menu items that run the disk installer. Padding with spaces
+// preserves the FAT file size and chain, including for multi-cluster plists.
+static int filterMenu(char *xml, unsigned size) {
+    BootMenu menu = {0};
+    if (!parseConfig(xml, size, &menu)) return 0;
+    if (!menu.count) return 1;
+    char *key = strstr(xml, "<key>Entries</key>");
+    if (!key) return 0;
+    const char *cursor = key;
+    if (!tag(&cursor, "<key>Entries</key>") || !tag(&cursor, "<array>")) return 0;
+    unsigned kept = 0;
+    for (unsigned i = 0; i < menu.count; ++i) {
+        const char *begin = cursor;
+        MenuEntry item = {0};
+        if (!readEntry(&cursor, &item)) return 0;
+        unsigned j = 0;
+        while (j < item.commands.count && strcasecmp(item.commands.line[j], "install")) ++j;
+        if (j == item.commands.count) ++kept;
+        else memset((char *)begin, ' ', cursor - begin);
+    }
+    if (!tag(&cursor, "</array>")) return 0;
+    if (!kept) memset(key, ' ', cursor - key);
+    memset(&menu, 0, sizeof menu);
+    return parseConfig(xml, size, &menu) && menu.count == kept;
+}
+
+static unsigned wordAt(const UINT8 *p) {
+    return p[0] | ((unsigned)p[1] << 8);
+}
+
+// Work on the private ESP snapshot only. The source medium remains bootable
+// with its installation option. Accept the FAT16 layout produced by the builder.
+static int installedMenu(UINT8 *esp) {
+    enum { FAT = 49, ROOT = FAT + 2*128, DATA = ROOT + 32, CLUSTER = 1024 };
+    if (wordAt(esp+11) != 512 || esp[13] != 2 || wordAt(esp+14) != FAT ||
+        esp[16] != 2 || wordAt(esp+17) != 512 || wordAt(esp+22) != 128) return 0;
+    for (UINT8 *e = esp + ROOT*512; e < esp + DATA*512 && *e; e += 32) {
+        if ((e[11] & 0x18) || memcmp(e, "BLCFG~1 PLI", 11)) continue;
+        UINT32 size;
+        memcpy(&size, e+28, sizeof size);
+        if (!size || size > CONFIG_LIMIT) return 0;
+        char xml[CONFIG_LIMIT+1];
+        unsigned first = wordAt(e+26);
+        for (int pass = 0; pass < 2; ++pass) {
+            unsigned cluster = first;
+            for (unsigned off = 0; off < size; off += CLUSTER) {
+                if (cluster < 2 || cluster-2 >= (ESP_SIZE-DATA)/2) return 0;
+                UINT8 *block = esp + DATA*512 + (cluster-2)*CLUSTER;
+                unsigned n = size-off < CLUSTER ? size-off : CLUSTER;
+                if (pass) memcpy(block, xml+off, n);
+                else memcpy(xml+off, block, n);
+                cluster = wordAt(esp + FAT*512 + cluster*2);
+            }
+            if (cluster < 0xfff8) return 0;
+            xml[size] = 0;
+            if (!pass && !filterMenu(xml, size)) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int prepare(Target *t, Source *src) {
     if (src->count < 2 || src->files[1].size < 112 || memcmp(src->files[1].bytes, "MZ", 2))
         return 0;
@@ -803,6 +884,7 @@ static int prepare(Target *t, Source *src) {
                6) ||
         memcmp(vbr + 446, "EFS1", 4) || vbr[19] != 0 || vbr[20] != 128)
         return 0;
+    if (!installedMenu(vbr)) return 0;
     if (!t->gpt) {
         // The VBR and MBR share their first stage, with bytes 3..89 reserved
         // for the FAT BPB. Preserve the target disk signature and other slots.
@@ -853,6 +935,9 @@ static int targetWrite(void *ctx, uint64_t b, const void *data) {
 }
 
 static int populate(Efs *fs, Source *src) {
+    static const char *const dirs[] = {"/tmp","/usr","/usr/bin","/usr/include","/bin"};
+    for (unsigned i=0; i<sizeof dirs/sizeof *dirs; ++i)
+        if (efs_create(fs,dirs[i],EFS_DIR)) return 0;
     for (unsigned i = 0; i < src->count; ++i) {
         File *file = &src->files[i];
         dialogLine(5, TITLE, "Copying %.60s", file->path);

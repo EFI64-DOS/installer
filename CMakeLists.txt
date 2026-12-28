@@ -2,6 +2,8 @@
 set(INSTALLER_EXTRA_FILES "" CACHE STRING "Additional files to package at the root of EFS")
 target_sources(KERNEL.EXE PRIVATE src/installer.c)
 target_include_directories(KERNEL.EXE PRIVATE include)
+configure_file("${EFI64DOS_WORKSPACE}/busybox/include/applets.def"
+               "${CMAKE_CURRENT_BINARY_DIR}/busybox_applets.def" COPYONLY)
 set(catalog "${EFI64DOS_WORKSPACE}/system")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${catalog}/packages.json" "${catalog}/tools/packages.py")
