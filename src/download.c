@@ -23,7 +23,7 @@ typedef struct {
     struct pbuf *incoming;
     unsigned offset;
     int connected, closed;
-    u32_t start, activity;
+    u32_t start, activity, timeout;
 } Stream;
 
 static void lost(void *arg, err_t err) {
@@ -49,7 +49,7 @@ static err_t incoming(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 
 static int pump(Stream *s) {
     IpPoll();
-    return s->pcb && sys_now() - s->activity < 15000 && sys_now() - s->start < 120000;
+    return s->pcb && sys_now() - s->activity < 15000 && sys_now() - s->start < s->timeout;
 }
 
 static int receiveBytes(void *arg, unsigned char *data, size_t length) {
@@ -134,6 +134,7 @@ typedef struct {
     int overflow;
     size_t pending, used, capacity;
     uint8_t *response;
+    int (*consume)(const uint8_t *,size_t);
 } Exchange;
 static Exchange *active;
 
@@ -169,7 +170,9 @@ _READ_WRITE_RETURN_TYPE TlsWrite(int fd,const void *buf,size_t n) {
         active->overflow=1;
         return -1;
     }
-    memcpy(active->response+active->used,buf,n);
+    if (active->consume) {
+        if (!active->consume(buf,n)) { active->overflow=1; return -1; }
+    } else memcpy(active->response+active->used,buf,n);
     active->used+=n;
     return n;
 }
@@ -183,6 +186,7 @@ static int transfer(Exchange *x,const char *host,uint16_t port,
     if (IpResolve(host,&ip)) return -EHOSTUNREACH;
     ip_addr_t addr={lwip_htonl(ip)};
     Stream *s=&x->tcp;
+    s->timeout=x->consume ? 600000 : 120000;
     s->start=s->activity=sys_now();
     s->pcb=tcp_new();
     if (!s->pcb) return -ENOMEM;
@@ -239,12 +243,12 @@ static int validName(const char *s) {
     return letters && label && s[-1]!='-';
 }
 
-int TlsClient(const char *host,uint16_t port,const void *request,size_t length,
-              void *response,size_t capacity) {
+static int client(const char *host,uint16_t port,const void *request,size_t length,
+                  void *response,size_t capacity,int (*consume)(const uint8_t *,size_t)) {
     if (!validName(host) || length>OS_TLS_MAX_REQUEST) return -EINVAL;
     if (busy) return -EBUSY;
     busy=1;
-    Exchange x={.response=response,.capacity=capacity,.pending=length};
+    Exchange x={.response=response,.capacity=capacity,.pending=length,.consume=consume};
     memcpy(x.request,request,length);
     FsDirEntry file;
     const char *path="C:/bin/OPENSSL.EXE";
@@ -273,6 +277,33 @@ int TlsClient(const char *host,uint16_t port,const void *request,size_t length,
 done:
     busy=0;
     return rc;
+}
+
+int TlsClient(const char *host,uint16_t port,const void *request,size_t length,
+              void *response,size_t capacity) {
+    return client(host,port,request,length,response,capacity,NULL);
+}
+
+int ReleaseGet(const char *host,const char *path,uint8_t *buf,size_t limit,
+               int (*consume)(const uint8_t *,size_t),int json) {
+    char request[OS_TLS_MAX_REQUEST+1];
+    int n=snprintf(request,sizeof request,
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: EFI64-DOS-Setup\r\n"
+        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",path,host);
+    if (n<=0 || n>OS_TLS_MAX_REQUEST) return 0;
+    int rc=client(host,443,request,n,buf,limit-1,consume);
+    if (rc<=0) {
+        FsSerialPrintf("Setup: HTTPS %s failed (%d)\n",host,rc);
+        return 0;
+    }
+    if (consume) return 1;
+    buf[rc]=0;
+    size_t len;
+    if (json) {
+        if (!body(buf,rc,&len)) return 0;
+        buf[len]=0;
+    }
+    return 1;
 }
 
 int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t limit, size_t *length) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Built into the kernel. The userland API never exposes raw disk writes.
 #include "installer.h"
+#include "online.h"
 #include "setup_version.h"
 #include <strings.h>
 #include "packages.h"
@@ -60,7 +61,8 @@ typedef struct {
 
 // Text-mode setup uses only the ANSI backend's fixed VGA palette. Keep all
 // dialog coordinates relative so the same layout fits 80x25 and larger modes.
-enum { DESKTOP = 1, PANEL, TITLE, FOCUS, WARNING, SHADOW, FIELD, ACCENT };
+#include "setup_gui.h"
+static int graphical;
 enum { BOX = 76, INNER = BOX - 4 };
 static int left, top, inputRow;
 
@@ -74,6 +76,7 @@ static void strip(int y, int x, int width, int color) {
 }
 
 static void footer(const char *keys) {
+    if (graphical) { GuiSetupFooter(keys); return; }
     strip(LINES - 1, 0, COLS, PANEL);
     mvaddnstr(LINES - 1, 2, keys, COLS - 4);
 }
@@ -84,15 +87,17 @@ static void dialogLine(int row, int color, const char *fmt, ...) {
     va_start(args, fmt);
     vsnprintf(text, sizeof text, fmt, args);
     va_end(args);
+    if (graphical) { GuiSetupRow(row,color,text); return; }
     strip(top + row, left + 2, INNER, color);
     mvaddnstr(top + row, left + 2, text, INNER);
 }
 
 static void page(int step, const char *title, int height, const char *keys) {
+    inputRow = height - 2;
+    if (graphical) { GuiSetupPage(step,title,height,keys); return; }
     erase();
     left = (COLS - BOX) / 2;
     top = (LINES - height) / 2;
-    inputRow = height - 2;
     paint(DESKTOP);
     mvaddstr(0, 2, "EFI64-DOS Setup");
     if (step) mvprintw(0, COLS - 14, "Step %d of 5", step);
@@ -116,12 +121,13 @@ static void page(int step, const char *title, int height, const char *keys) {
 }
 
 static int key(void) {
-    refresh();
-    int k = getch();
+    if (!graphical) refresh();
+    int k = graphical ? GuiSetupKey() : getch();
     return k >= 'A' && k <= 'Z' ? k + 32 : k;
 }
 
 static void notice(const char *text) {
+    if (graphical) { GuiSetupRow(18,WARNING,text); GuiSetupFooter("Press any key to continue"); key(); return; }
     strip(LINES-3, 1, COLS-2, WARNING);
     mvaddnstr(LINES-3, 2, text, COLS-4);
     footer("Press any key to continue");
@@ -159,7 +165,7 @@ static int selectDisk(Target *t) {
         dialogLine(2, PANEL, "Setup will install EFI64-DOS on a hard disk in your computer.");
         dialogLine(3, PANEL, "Choose a disk below. You can review its partitions on the next screen.");
         dialogLine(5, TITLE, " Disk         Size       Model                         Serial number");
-        for (unsigned i = 0; i < rows; ++i) strip(top+6+i, left+2, INNER, FIELD);
+        if (!graphical) for (unsigned i = 0; i < rows; ++i) strip(top+6+i, left+2, INNER, FIELD);
         for (unsigned d = first; d < count && d < first + rows; ++d) {
             UINT32 sectors;
             char model[41], serial[21];
@@ -175,6 +181,8 @@ static int selectDisk(Target *t) {
         if (!count) dialogLine(6, WARNING, " No disks detected. Connect an IDE or AHCI drive and restart Setup.");
         dialogLine(7+rows, TITLE, "Setup will ask for confirmation before writing to the disk.");
         int c = key();
+        if (c>=GUI_ROW+6 && c<GUI_ROW+6+(int)rows && first+c-GUI_ROW-6<count)
+            selected=first+c-GUI_ROW-6;
         if (c == 'q')
             return 0;
         if ((c == 'j' || c == KEY_DOWN) && selected + 1 < DiskCount())
@@ -375,6 +383,8 @@ static int partition(Target *t) {
         int c = key();
         if (c == 'q')
             return 0;
+        if (c>=GUI_ROW+6 && c<GUI_ROW+10)
+            s=s/4*4+c-GUI_ROW-6;
         if (c == 'j' || c == KEY_DOWN)
             s = (s + 1) % t->slots;
         if (c == 'k' || c == KEY_UP)
@@ -486,7 +496,7 @@ static int confirm(Target *t) {
 
 static void deploy(Target *t);
 
-static void addFeatures(void);
+static void installedSetup(void);
 static int maintenance(Target *t);
 
 static void runSetup(int uefi, int features) {
@@ -525,7 +535,9 @@ static void runSetup(int uefi, int features) {
         bkgdset(' ' | COLOR_PAIR(DESKTOP));
     }
     static Target t;
-    if (features) addFeatures();
+    if (graphical) graphical = GuiSetupBegin();
+    if (!features) FsSerialPrintf("Installer: %s Setup\n", graphical ? "Graphical" : "Text");
+    if (features) installedSetup();
     while (!features && selectDisk(&t)) {
         if (!loadTable(&t, uefi)) {
             notice("Unreadable, too small, unsupported or inconsistent table.");
@@ -546,7 +558,11 @@ static void runSetup(int uefi, int features) {
     clearerr(stdin);
 }
 
-void RunInstaller(int uefi) { runSetup(uefi, 0); }
+void RunInstaller(int uefi, int gui) {
+    graphical = gui;
+    runSetup(uefi, 0);
+    graphical = 0;
+}
 
 void RunSetup(void) {
     runSetup(0, 1);
@@ -565,6 +581,8 @@ enum { INIT_COUNT = sizeof initFiles / sizeof *initFiles };
 enum { USERLAND_COUNT = sizeof userlandFiles / sizeof *userlandFiles };
 
 typedef struct {
+    Efs *media;
+    const char *release;
     UINT8 *esp;
     unsigned espSectors;
     File files[MENU_LIMIT + 4 + PACKAGE_LIMIT + USERLAND_COUNT + INIT_COUNT];
@@ -573,7 +591,7 @@ typedef struct {
 
 static void progress(const char *text) {
     dialogLine(5, TITLE, "%s", text);
-    refresh();
+    if (!graphical) refresh();
     FsSerialPrintf("Installer: %s\n", text);
 }
 
@@ -582,11 +600,12 @@ static void meter(const char *units, unsigned done, unsigned total) {
     enum { WIDTH = INNER - 8 };
     unsigned filled = WIDTH * done / total;
     dialogLine(7, PANEL, "%s    %u of %u", units, done, total);
+    if (graphical) { GuiSetupProgress(done,total); return; }
     strip(top+8, left+2, WIDTH, FIELD);
     if (filled) strip(top+8, left+2, filled, FOCUS);
     paint(TITLE);
     mvprintw(top+8, left+INNER-4, "%3u%%", 100 * done / total);
-    refresh();
+    if (!graphical) refresh();
 }
 
 // Snapshot all inputs before formatting. Only the manifest's system files
@@ -595,6 +614,19 @@ static int addFile(Source *src, const char *path) {
     if (src->count >= sizeof src->files / sizeof *src->files || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
         strchr(path, ':') || strstr(path, "//") || strstr(path, "/./") || strstr(path, "/../"))
         return 0;
+    if (src->media) {
+        EfsInode inode;
+        size_t n;
+        if (efs_lstat(src->media,path,&inode) || inode.mode != EFS_FILE ||
+            inode.size_bytes > (src->count ? 32u<<20 : 4096)) return 0;
+        File *file = &src->files[src->count++];
+        strcpy(file->path,path);
+        file->size = inode.size_bytes;
+        file->bytes = HeapTryAlloc(file->size+1);
+        if (!file->bytes) return 0;
+        file->bytes[file->size] = 0;
+        return !efs_read(src->media,path,0,file->bytes,file->size,&n) && n==file->size;
+    }
     FsDirEntry entry;
     char source[256] = "C:";
     strcpy(source + 2, path);
@@ -789,6 +821,10 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         if (items[cursor].remote)
             dialogLine(17, PANEL, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
         int c = key();
+        if (c>=GUI_ROW+4 && c<GUI_ROW+15 && first+c-GUI_ROW-4<count) {
+            cursor=first+c-GUI_ROW-4;
+            c=' ';
+        }
         if (c == 'q') return -1;
         if (c == '\n' || c == '\r' || c == KEY_ENTER) break;
         if ((c == 'j' || c == KEY_DOWN) && cursor + 1 < count) cursor++;
@@ -858,9 +894,12 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
     if (src->count >= sizeof src->files / sizeof *src->files) return 0;
     File *version = &src->files[src->count++];
     strcpy(version->path, VERSION_PATH);
-    version->size = sizeof(SETUP_VERSION);
+    const char *release = src->release ? src->release : SETUP_VERSION;
+    version->size = strlen(release)+1;
     version->bytes = malloc(version->size);
-    memcpy(version->bytes, SETUP_VERSION "\n", version->size);
+    if (!version->bytes) return 0;
+    memcpy(version->bytes, release, version->size);
+    version->bytes[version->size-1] = '\n';
     return 1;
 }
 
@@ -937,7 +976,8 @@ static int filterMenu(char *xml, unsigned size) {
         MenuEntry item = {0};
         if (!readEntry(&cursor, &item)) return 0;
         unsigned j = 0;
-        while (j < item.commands.count && strcasecmp(item.commands.line[j], "install")) ++j;
+        while (j < item.commands.count && strcasecmp(item.commands.line[j], "install") &&
+               strcasecmp(item.commands.line[j], "install-gui")) ++j;
         if (j == item.commands.count) ++kept;
         else memset((char *)begin, ' ', cursor - begin);
     }
@@ -1108,7 +1148,7 @@ static int populate(Efs *fs, Source *src) {
     for (unsigned i = 0; i < src->count; ++i) {
         File *file = &src->files[i];
         dialogLine(5, TITLE, "Copying %.60s", file->path);
-        refresh();
+        if (!graphical) refresh();
         for (char *p = file->path + 1; *p; ++p) {
             if (*p != '/')
                 continue;
@@ -1266,6 +1306,12 @@ static void deploy(Target *t) {
     finish(t, ok);
 }
 
+static void restartSetup(void) {
+    while (key()!='r') {}
+    __asm__ volatile("cli; outb %0, $0x64" : : "a"((UINT8)0xfe));
+    for (;;) __asm__ volatile("hlt");
+}
+
 static void finish(Target *t, int ok) {
     page(5, ok ? "Setup Complete" : "Setup Failed", 12, "R = Restart computer");
     progress(ok ? "Installation complete. All writes verified."
@@ -1274,11 +1320,7 @@ static void finish(Target *t, int ok) {
     dialogLine(7, PANEL, "%s", ok ? "Remove the installation medium before booting the target."
                              : "Restart from the installation medium to try again.");
     dialogLine(9, PANEL, "Press R to restart, or power off the machine.");
-    while (key() != 'r') {
-    }
-    __asm__ volatile("cli; outb %0, $0x64" : : "a"((UINT8)0xfe));
-    for (;;)
-        __asm__ volatile("hlt");
+    restartSetup();
 }
 
 // Maintenance uses the selected partition directly. C: is still the boot
@@ -1346,7 +1388,7 @@ static int matches(Efs *fs, File *file, EfsInode *inode) {
     return 1;
 }
 
-static int applyFiles(Target *t, Efs *fs, Source *src, int adding) {
+static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
     // Reserve replacements before publishing any of them. Temporary names
     // must be unused. Never clean up a file left by a different operation.
     char staged[sizeof src->files / sizeof *src->files][24] = {{0}};
@@ -1356,7 +1398,7 @@ static int applyFiles(Target *t, Efs *fs, Source *src, int adding) {
         File *f = &src->files[i];
         EfsInode old;
         dialogLine(5, TITLE, "Checking %.59s", f->path);
-        refresh();
+        if (!graphical) refresh();
         if (i && !validPath(f->path)) goto done;
         if (!ensureParents(fs, f->path)) goto done;
         int rc = efs_lstat(fs, f->path, &old);
@@ -1378,7 +1420,7 @@ static int applyFiles(Target *t, Efs *fs, Source *src, int adding) {
         if (!rc && (old.flags & EFS_PERMISSIONS) &&
             efs_setattr(fs, temp, old.uid, old.gid, old.permissions)) goto done;
     }
-    if (!DiskFlush(t->disk)) goto done;
+    if (!DiskFlush(disk)) goto done;
     // The manifest, kernel and version label are the final three changes.
     for (unsigned step = 0; step < src->count; ++step) {
         unsigned i = step;
@@ -1393,7 +1435,7 @@ static int applyFiles(Target *t, Efs *fs, Source *src, int adding) {
 done:
     for (unsigned i = 0; i < src->count; ++i)
         if (staged[i][0]) efs_remove(fs, staged[i]);
-    return DiskFlush(t->disk) && ok;
+    return DiskFlush(disk) && ok;
 }
 
 static void maintainFiles(Target *t, Efs *fs, const char *version, int adding) {
@@ -1429,7 +1471,7 @@ static void maintainFiles(Target *t, Efs *fs, const char *version, int adding) {
         notice("Installation changed. No files were written.");
         goto done;
     }
-    int ok = applyFiles(t, target, &src, adding);
+    int ok = applyFiles(t->disk, target, &src, adding);
     efs_unmount(target);
     if (ok) {
         target = openTarget(t, 0);
@@ -1452,7 +1494,7 @@ static int maintenance(Target *t) {
         return 1;
     }
     page(0, "Checking for EFI64-DOS", 9, "Reading disk without making changes...");
-    refresh();
+    if (!graphical) refresh();
     for (int i = 0; i < t->slots; ++i) {
         if (pairedEsp(t, i) < 0) continue;
         t->efs = i;
@@ -1499,5 +1541,96 @@ static int maintenance(Target *t) {
             deploy(t);
             return 1;
         }
+    }
+}
+
+static void downloadMeter(unsigned bytes, unsigned total) {
+    meter("KiB received",bytes>>10,(total+1023)>>10);
+}
+
+static void onlineUpdate(void) {
+    Efs *target = FsSystemEfs();
+    char current[48], check[48];
+    if (!target || !FsFlushWrites() || !identify(target,current)) {
+        notice("Cannot identify the running installation.");
+        return;
+    }
+    SetupRelease release;
+    page(0,"Software Update",15,"Please wait...");
+    progress("Checking EFI64-DOS/system on GitHub...");
+    if (!LatestRelease(&release)) {
+        notice("Cannot verify GitHub release details. Check networking and retry.");
+        return;
+    }
+    dialogLine(3,PANEL,"Installed      %s",current);
+    dialogLine(5,PANEL,"Latest stable  %s",release.tag);
+    FsSerialPrintf("Installer: GitHub latest %s (%u bytes)\n",release.tag,release.size);
+    if (!strcmp(current,release.tag)) {
+        notice("You already have the latest release.");
+        return;
+    }
+    dialogLine(7,PANEL,"Download %u MiB into memory and verify SHA-256.",(release.size+1048575)>>20);
+    dialogLine(9,WARNING,"Switching builds can downgrade a development or preview system.");
+    footer("D = Download and review     Any other key = Back");
+    if (key()!='d') return;
+    page(0,"Downloading EFI64-DOS",12,"No files will be replaced until you confirm.");
+    progress("Downloading installer ISO from GitHub...");
+    Efs *media = DownloadRelease(&release,downloadMeter);
+    if (!media) {
+        notice("Download or verification failed. The installation is unchanged.");
+        return;
+    }
+    static Source src;
+    memset(&src,0,sizeof src);
+    src.media=media;
+    src.release=release.tag;
+    int ready=identify(media,NULL) && chooseFiles(&src,0,target)==1;
+    CloseRelease(media);
+    src.media=NULL;
+    if (!ready) {
+        notice("Incompatible installer image or insufficient memory.");
+        goto done;
+    }
+    FsSerialPrintf("Installer: Verified %s\n",release.tag);
+    page(0,"Confirm Online Update",15,"Q = Cancel");
+    dialogLine(2,PANEL,"Installed   %s",current);
+    dialogLine(3,PANEL,"Verified    %s",release.tag);
+    dialogLine(5,PANEL,"Replace system files on C: and keep home, accounts and services.");
+    dialogLine(6,PANEL,"The partition table and bootloader will stay unchanged.");
+    dialogLine(8,WARNING,"Close other programs and back up your files before proceeding.");
+    dialogLine(10,TITLE,"A restart is required. Do not interrupt the update.");
+    char typed[16];
+    if (!prompt("Type 'update' and press ENTER: ",typed,15) || strcmp(typed,"update")) goto done;
+    page(0,"Updating EFI64-DOS",12,"Please keep the computer turned on.");
+    if (target!=FsSystemEfs() || !FsFlushWrites() || !identify(target,check) || strcmp(current,check)) {
+        notice("The installation changed. Update cancelled.");
+        goto done;
+    }
+    int ok=applyFiles(FsSystemDisk(),target,&src,0) && FsFlushWrites() &&
+           identify(target,check) && !strcmp(check,release.tag);
+    FsSerialPrintf("Installer: Online update %s\n",ok?"complete":"failed");
+    if (!ok) {
+        notice("Update failed. Check free space. Use recovery media if interrupted.");
+        goto done;
+    }
+    page(0,"Update Complete",11,"R = Restart computer");
+    dialogLine(4,PANEL,"EFI64-DOS %s is installed.",release.tag);
+    dialogLine(6,TITLE,"Press R to restart.");
+    restartSetup();
+done:
+    for (unsigned i=0;i<src.count;i++) free(src.files[i].bytes);
+}
+
+static void installedSetup(void) {
+    for (;;) {
+        page(0,"EFI64-DOS Maintenance",13,"U = Check for updates     A = Add features     Q = Exit");
+        dialogLine(2,PANEL,"Running build   %s",SETUP_VERSION);
+        dialogLine(5,FOCUS," U   Check GitHub for the latest stable release");
+        dialogLine(7,FIELD," A   Add optional features");
+        dialogLine(9,PANEL," Q   Return to the shell");
+        int c=key();
+        if (c=='a') { addFeatures(); return; }
+        if (c=='u' || c=='\r' || c=='\n' || c==KEY_ENTER) onlineUpdate();
+        if (c=='q' || c==27) return;
     }
 }

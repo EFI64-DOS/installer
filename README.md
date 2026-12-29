@@ -1,6 +1,15 @@
 # EFI64-DOS installer
 
-This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the PDCursesMod disk installer. Setup removes this entry from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
+This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the PDCursesMod disk installer. Setup removes both installer entries from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
+
+## Graphical Setup (experimental)
+
+Choose **Graphical Setup (experimental)** on the installation medium. It draws
+directly to a 640x480 or larger linear framebuffer and falls back to text
+when one is unavailable. Click a disk or slot to select it, then click a
+button to continue. Click optional components to toggle them. Keyboard
+shortcuts and typed confirmations are the same in both interfaces.
+The two interfaces share disk validation, partition planning and file copying.
 
 ## Using Setup
 
@@ -38,8 +47,7 @@ Update leaves the ESP, partition tables, home directories, account databases,
 existing runit and service scripts, DEMO.C and separately downloaded programs
 in place. It keeps the installed TLS provider and creates missing system
 directories and library links. It can also reapply the same build. The media
-determines the target version, so check it before confirming. Setup does
-not query GitHub for newer OS releases.
+determines the target version, so check it before confirming. Media updates work offline.
 
 Back up first. Setup needs enough free EFS blocks and inodes to stage changed
 files alongside the old copies. It verifies writes and publishes replacements
@@ -51,10 +59,34 @@ New installations and updates record the media build in
 `/etc/efi64dos-release`. Release builds use the system revision in SOURCES.txt.
 Development builds show the local system revision with a dev prefix.
 Setup recognizes selected older releases by exact kernel SHA-256 and labels
-other installations without a marker as unversioned. The version is for
-display only. Running `setup` from the installed shell continues to provide
-Add Features for online downloads. Boot the medium for offline components,
-updates and full reinstalls.
+other installations without a marker as unversioned. Boot the medium for offline components, partition editing and full reinstalls.
+
+## Online system updates
+
+Run `setup` as root on the installed system and press **U** or **Enter**.
+Setup queries GitHub's latest stable release for EFI64-DOS/system. If the
+installed tag matches, Setup stops before downloading the ISO. Otherwise
+compare the displayed builds. A development build or preview can be newer
+than the stable release. Press **D** to download, or any other key to go back.
+Use **A** from the maintenance menu to add features without checking for updates.
+
+Setup needs working DNS, HTTPS, a trusted clock or NTP, and enough free RAM
+to hold the boot volume and selected files. In QEMU use `-cpu max` and
+`-nic user,model=e1000`. Setup streams the whole installer ISO, verifies
+its exact byte count and SHA-256 against GitHub's HTTPS metadata, then
+mounts the embedded EFS image read-only in RAM. This trusts GitHub and the
+release publisher. There is no independent release signature.
+
+Back up first and close other programs. Type `update` and press **Enter**
+to apply the verified files to C: using the same staging and preservation
+rules as a media update. Press **R** to restart after success. Keep recovery
+media handy in case a write or power failure interrupts replacement.
+The installed kernel provides Setup, so older installations without this
+menu need a one-time media update to a build containing it.
+
+The reader supports the project's `installer-<commit>` tags, a first asset
+named `EFI64DOS-Installer.iso`, and the current El Torito boot layout.
+An incompatible release or a changed bundle layout may require media.
 
 ## System directories
 
@@ -161,7 +193,7 @@ the catalog entry. Both toolchain downloads require a network connection.
 
 ## Add features after installation
 
-Boot the installed disk and run `setup` or `setup.exe` from any directory. Bash resolves the EDOS client through PATH. The kernel checks the executable path before opening the feature picker. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
+Boot the installed disk and run `setup` or `setup.exe` from any directory. Bash resolves the EDOS client through PATH. The kernel checks the executable path before opening the maintenance menu. Press **A** for Add Features. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
 
 To update a recipe, review the corresponding checkout and run
 `python3 system/tools/packages.py --pin MAKE.EXE 0 pdpmake` from the workspace, review the generated

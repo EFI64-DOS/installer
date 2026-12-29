@@ -1,6 +1,6 @@
 # Keep raw block access inside the kernel while owning the installer separately.
 set(INSTALLER_EXTRA_FILES "" CACHE STRING "Additional files to package at the root of EFS")
-target_sources(KERNEL.EXE PRIVATE src/installer.c)
+target_sources(KERNEL.EXE PRIVATE src/installer.c src/setup_gui.c)
 target_include_directories(KERNEL.EXE PRIVATE include)
 set(commands "${EFI64DOS_WORKSPACE}/gnu/coreutils/commands.txt")
 set(extra "${EFI64DOS_WORKSPACE}/system/utils/tools/commands.txt")
@@ -44,8 +44,8 @@ target_link_libraries(account_crypto PRIVATE kernel_platform)
 target_compile_options(account_crypto PRIVATE -O2 -U_MSC_VER -Wno-macro-redefined)
 target_link_libraries(KERNEL.EXE PRIVATE account_crypto)
 target_sources(KERNEL.EXE PRIVATE src/download.c)
-target_sources(KERNEL.EXE PRIVATE src/packages.c src/version.c)
-set_source_files_properties(src/packages.c src/version.c TARGET_DIRECTORY KERNEL.EXE PROPERTIES COMPILE_OPTIONS "-U_MSC_VER")
+target_sources(KERNEL.EXE PRIVATE src/packages.c src/version.c src/online.c)
+set_source_files_properties(src/packages.c src/version.c src/online.c TARGET_DIRECTORY KERNEL.EXE PROPERTIES COMPILE_OPTIONS "-U_MSC_VER")
 
 # Release builds use exported trees without .git. The release builder records
 # the precise system revision in SOURCES.txt before configuring CMake.
