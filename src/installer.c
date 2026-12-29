@@ -180,7 +180,7 @@ static int selectDisk(Target *t) {
             else
                 dialogLine(row, color, " %-5u %8u MiB    %-28.28s  %.20s", d, sectors / MIB, model, serial);
         }
-        if (!count) dialogLine(6, WARNING, " No disks detected. Connect an IDE or AHCI drive and restart Setup.");
+        if (!count) dialogLine(6, WARNING, " No disks detected. Connect an IDE, AHCI, VirtIO-SCSI or FireWire disk.");
         dialogLine(7+rows, TITLE, "Setup will ask for confirmation before writing to the disk.");
         int c = key();
         if (c>=GUI_ROW+6 && c<GUI_ROW+6+(int)rows && first+c-GUI_ROW-6<count)
