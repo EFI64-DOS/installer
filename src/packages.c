@@ -157,7 +157,7 @@ static Input *lookup(const char *name) {
     while (!strncmp(name, "./", 2)) name += 2;
     if (!strcmp(name, "out.exe")) return &work->output;
     if (!strcmp(name, "curses.h") && work->header.bytes) return &work->header;
-    if (!strcmp(name, "pdc.a") && work->library.bytes) return &work->library;
+    if (!strcmp(name, "ncurses.a") && work->library.bytes) return &work->library;
     for (unsigned i = 0; i < work->count; i++)
         if (!strcmp(name, work->files[i].name)) return &work->files[i];
     return NULL;
@@ -263,7 +263,7 @@ static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
         const char *ext = strrchr(name, '.');
         if (ext && !strcmp(ext, ".c")) args[argc++] = name;
     }
-    if (package->curses) args[argc++] = "pdc.a";
+    if (package->curses) args[argc++] = "ncurses.a";
     args[argc++] = "-o";
     args[argc++] = "out.exe";
     args[argc] = NULL;
@@ -339,7 +339,7 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
         if (!media(&work->provider,providerPath) || !media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
     }
     if (package->curses && (!media(&work->header,"C:/usr/include/curses.h") ||
-                             !media(&work->library,"C:/usr/lib64/libpdcurses.a"))) return 0;
+                             !media(&work->library,"C:/usr/lib64/libncurses.a"))) return 0;
     work->count = work->used = 0;
     int gcc = !strcmp(path, "/bin/GCC.EXE");
     unsigned limit = gcc ? 14u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;

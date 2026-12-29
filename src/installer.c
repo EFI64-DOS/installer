@@ -724,7 +724,7 @@ static void runSetup(int uefi, int features) {
         return;
     }
     InstallerActive = 1;
-    SCREEN *screen = newterm(NULL, NULL, NULL);
+    SCREEN *screen = newterm("edos", stdout, stdin);
     if (!screen) {
         InstallerActive = 0;
         return;

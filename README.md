@@ -1,6 +1,6 @@
 # EFI64-DOS installer
 
-This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the PDCursesMod disk installer. Setup removes both installer entries from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
+This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the ncurses disk installer. Setup removes both installer entries from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
 
 ## Graphical Setup (experimental)
 
@@ -223,7 +223,7 @@ After planning partitions, use J/K or the arrow keys and Space to change optiona
 
 ## Installer-only ISO
 
-The workspace target `installer-iso` reads the [system catalog](https://github.com/EFI64-DOS/system/blob/main/packages.json) at build time. CMake generates the media profile and trusted recipes together. Each download becomes an unchecked `@ /NAME.EXE` entry in `C:/INSTALL.LST`. TinyCC uses the platform headers in `/usr/include` and the static runtime and PDCurses archives in `/usr/lib64`. Root links `/include`, `/lib` and `/lib64` point into `/usr`.
+The workspace target `installer-iso` reads the [system catalog](https://github.com/EFI64-DOS/system/blob/main/packages.json) at build time. CMake generates the media profile and trusted recipes together. Each download becomes an unchecked `@ /NAME.EXE` entry in `C:/INSTALL.LST`. TinyCC uses the platform headers in `/usr/include` and the static runtime and ncurses archives in `/usr/lib64`. Root links `/include`, `/lib` and `/lib64` point into `/usr`.
 Leave GitHub entries unchecked for an offline install.
 
 With a selection, the guest obtains a DHCP lease, resolves names, sets UTC
