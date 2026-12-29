@@ -82,7 +82,7 @@ cmake -S system -B cmake-build-debug \
 cmake --build cmake-build-debug --target bootdisk bootiso -j4
 ```
 
-Extra inputs use their basenames on EFS. Use a quoted semicolon-separated list for multiple files. The generated manifest allows 31 files including the kernel, up to 4096 bytes in total. Paths use printable ASCII and are limited to 253 bytes with at most 55 bytes per component.
+Extra inputs use their basenames on EFS. Use a quoted semicolon-separated list for multiple files. The generated manifest allows 48 entries including the kernel, up to 4096 bytes in total. Paths use printable ASCII and are limited to 253 bytes with at most 55 bytes per component.
 
 ## At installation time
 
@@ -106,7 +106,7 @@ Setup always installs `/etc/ssl/certs/ca-certificates.crt`. The build needs the 
 
 The GNU Wget HTTPS subset ships as `/bin/wget.exe` with the required userland.
 
-## Optional GCC
+## Optional GCC and GNU binutils
 
 Select **GCC 17 C compiler** during installation or in Add Features. Setup
 downloads a pinned archive from EFI64-DOS/gnu and checks the SHA-256 lock
@@ -114,6 +114,12 @@ and EDOS headers before writing CC1.EXE and GCC.EXE to /bin. The two files
 use about 35 MiB. TinyCC remains installed for assembly and linking. If an
 installation was interrupted, rerun Setup to add any missing file. Existing
 files must match the pinned bytes before Setup reuses them.
+
+Select **GNU binutils** separately or together with GCC. Setup checks the
+pinned archive and installs AS, LD, AR, RANLIB, NM, SIZE, STRINGS, OBJCOPY,
+OBJDUMP and STRIP in /bin and libedoscrt.a in /usr/lib64. Allow 11 MiB.
+Use `gcc -fuse-ld=bfd` to select GNU as and ld. The installer carries only
+the catalog entry. Both toolchain downloads require a network connection.
 
 ## Add features after installation
 

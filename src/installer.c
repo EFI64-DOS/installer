@@ -548,6 +548,7 @@ void RunSetup(void) {
 }
 
 typedef PackageFile File;
+enum { MENU_LIMIT = 48 };
 
 static const char *const userlandFiles[] = {
 #include "userland.inc"
@@ -560,7 +561,7 @@ enum { USERLAND_COUNT = sizeof userlandFiles / sizeof *userlandFiles };
 
 typedef struct {
     UINT8 *esp;
-    File files[40 + 4 + USERLAND_COUNT + INIT_COUNT];
+    File files[MENU_LIMIT + 4 + PACKAGE_LIMIT + USERLAND_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
 
@@ -636,7 +637,7 @@ static int chooseFiles(Source *src, int features) {
     char *line = (char *)list->bytes;
     if (memchr(line, 0, list->size))
         return 0;
-    Item items[40];
+    Item items[MENU_LIMIT];
     unsigned count = 0;
     while (*line) {
         char *path = line;
@@ -645,7 +646,7 @@ static int chooseFiles(Source *src, int features) {
             *line++ = 0;
         if (!*path || *path == '#')
             continue;
-        if (count == 40)
+        if (count == MENU_LIMIT)
             return 0;
         char mode = '!';
         if (strchr("!+-@", path[0]) && path[1] == ' ') {
@@ -663,10 +664,13 @@ static int chooseFiles(Source *src, int features) {
         if (mode == '@') {
             char target[256] = "C:";
             FsDirEntry entry;
-            strcpy(target + 2, path);
-            installed = FsFindPath((const CHAR8 *)target, &entry);
-            if (!strcmp(path,"/bin/GCC.EXE"))
-                installed = installed && FsFindPath((const CHAR8 *)"C:/bin/CC1.EXE",&entry);
+            const char *const *paths;
+            unsigned n = PackageOutputs(path, &paths);
+            installed = n != 0;
+            for (unsigned j = 0; j < n && installed; ++j) {
+                strcpy(target + 2, paths[j]);
+                installed = FsFindPath((const CHAR8 *)target, &entry) && !entry.IsDirectory;
+            }
         }
         items[count++] = (Item){path, mode == '!', mode == '!' || mode == '+' || installed,
                                 mode == '@', installed};
@@ -743,9 +747,10 @@ static int chooseFiles(Source *src, int features) {
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
                  (int)i==tls ? (items[i].selected ? "OpenSSL (clear to use Mbed TLS)" : "OpenSSL (Mbed TLS will be installed)") :
-                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C compiler (35 MiB, uses TinyCC)" :
+                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C compiler (35 MiB)" :
+                 !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
-                 items[i].installed ? "On disk" : !strcmp(items[i].path,"/bin/GCC.EXE") ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
+                 items[i].installed ? "On disk" : PackageBinaryFile(items[i].path) ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
         dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
         if (items[cursor].remote)
             dialogLine(17, PANEL, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
@@ -769,7 +774,7 @@ static int chooseFiles(Source *src, int features) {
             items[tls].selected=1;
         } else {
             PackageProvider(0);
-            if (count==40) return 0;
+            if (count==MENU_LIMIT) return 0;
             items[count++]=(Item){"/bin/MBEDTLS.EXE",1,1,0,0};
         }
     }
@@ -788,7 +793,8 @@ static int chooseFiles(Source *src, int features) {
                 if (!addFile(src,initFiles[j])) return 0;
         } else if (items[i].selected && items[i].remote && !items[i].installed) {
             File *file = &src->files[src->count];
-            if (src->count+2 > sizeof src->files / sizeof *src->files) return 0;
+            const char *const *outputs;
+            if (src->count + PackageOutputs(items[i].path, &outputs) > sizeof src->files / sizeof *src->files) return 0;
             int added = PackageBuild(items[i].path, file, progress);
             if (!added) return -2;
             src->count += added;
@@ -817,11 +823,12 @@ static int chooseFiles(Source *src, int features) {
 static int addFeature(const File *file) {
     CHAR8 temp[32], target[256] = "C:";
     FsDirEntry entry;
-    if (!PackageKnown(file->path) && strcmp(file->path,"/bin/CC1.EXE")) return 0;
+    int binary = PackageBinaryFile(file->path);
+    if (!PackageKnown(file->path) && !binary) return 0;
     strcpy((char *)target + 2, file->path);
     if (FsFindPath(target, &entry)) {
-        // A previous interruption may have left the verified backend in place.
-        if (strcmp(file->path,"/bin/CC1.EXE") && strcmp(file->path,"/bin/GCC.EXE")) return 0;
+        // A previous interruption may have left a verified package member in place.
+        if (!binary) return 0;
         if (entry.IsDirectory || entry.FileSize!=file->size || entry.uid || (entry.permissions&0022)) return 0;
         UINT8 *data=HeapTryAlloc(file->size);
         if (!data) return 0;
@@ -832,7 +839,7 @@ static int addFeature(const File *file) {
     for (unsigned i = 0; i < 100; ++i) {
         snprintf((char *)temp, sizeof temp, "C:/SETUP%u.TMP", i);
         if (FsFindPath(temp, &entry)) continue;
-        if (!FsCreateMode(temp, 0, &entry, 0755)) return 0;
+        if (!FsCreateMode(temp, 0, &entry, !strncmp(file->path, "/usr/lib64/", 11) ? 0644 : 0755)) return 0;
         if (!FsWriteFile(&entry, file->bytes, file->size) || !FsFlushWrites() ||
             !FsRenamePath(temp, target)) {
             FsDeletePath(temp);
@@ -861,7 +868,7 @@ static void addFeatures(void) {
             FsSerialPrintf("Installer: Added %s\n", src.files[i].path);
         }
         page(0, "Add Features", 10, "Press any key to return to the shell.");
-        dialogLine(2, TITLE, "Added %u of %u selected features to C:.", i-1, src.count-1);
+        dialogLine(2, TITLE, "Added %u of %u selected files to C:.", i-1, src.count-1);
         if (i < src.count)
             dialogLine(4, WARNING, "Failed writing %.50s. Check free space.", src.files[i].path);
         key();

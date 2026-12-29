@@ -23,7 +23,7 @@ extern void FsSerialPrintf(const char *, ...);
 extern const OsClockApi NativeClock;
 
 typedef struct { const char *repo, *revision, *digest, *paths; } Archive;
-typedef struct { const char *path; int curses, freestanding; char *defines[5]; Archive parts[2]; int binary; } Package;
+typedef struct { const char *path; int curses, freestanding; char *defines[5]; Archive parts[2]; unsigned binary; const char *outputs[PACKAGE_LIMIT]; } Package;
 static const Package packages[] = {
 #include "packages.inc"
 };
@@ -35,6 +35,21 @@ static const Package *findPackage(const char *path) {
 }
 
 int PackageKnown(const char *path) { return findPackage(path) != NULL; }
+
+// The compiled catalog controls every destination, including companion files.
+unsigned PackageOutputs(const char *path, const char *const **paths) {
+    const Package *p = findPackage(path);
+    if (!p) return 0;
+    *paths = p->binary ? p->outputs : &p->path;
+    return p->binary ? p->binary : 1;
+}
+
+int PackageBinaryFile(const char *path) {
+    for (unsigned i = 0; i < sizeof(packages)/sizeof(*packages); ++i)
+        for (unsigned j = 0; j < packages[i].binary; ++j)
+            if (!strcmp(path, packages[i].outputs[j])) return 1;
+    return 0;
+}
 
 enum { MAX_FILES = 320, GZIP_LIMIT = 4<<20, TAR_LIMIT = 8<<20, OUTPUT_LIMIT = 2<<20 };
 typedef struct {
@@ -275,31 +290,40 @@ static int compile(const Package *package, uint8_t **bytes, uint32_t *size) {
     return 1;
 }
 
-// Only the catalog can specify a binary pair. Both names, lengths and
-// contents have already passed the same SHA-256 lock as source packages.
-static int gccPair(PackageFile *out) {
-    if (work->count != 2) return 0;
-    Input *cc = work->files, *driver = cc+1;
-    for (unsigned i=0; i<2; ++i) {
-        Input *f = work->files+i;
+// unpack() checked the ordered names, lengths and contents against SHA-256.
+// Validate the entire package before handing any files to the disk writer.
+static int binaryFiles(const Package *package, PackageFile *out) {
+    if (work->count != package->binary || work->count > PACKAGE_LIMIT) return 0;
+    for (unsigned i = 0; i < work->count; ++i) {
+        Input *f = &work->files[i];
+        if (!strcmp(package->outputs[i], "/usr/lib64/libedoscrt.a")) {
+            if (f->size < 8 || memcmp(f->bytes, "!<arch>\n", 8)) return 0;
+            continue;
+        }
         EdosExecHeader *h = (EdosExecHeader *)f->bytes;
         if (f->size < sizeof(*h) || h->magic != EDOS_MAGIC || h->version != EDOS_VERSION ||
             h->mem_size > EDOS_MAX_IMAGE || h->file_size > h->mem_size ||
-            h->reloc_offset != sizeof(*h)+h->file_size ||
+            h->entry_offset >= h->file_size || h->reloc_offset != sizeof(*h)+h->file_size ||
             h->reloc_offset + (uint64_t)h->reloc_count*8 != f->size) return 0;
     }
-    out[1].bytes = HeapTryAlloc(driver->size);
-    if (!out[1].bytes) return 0;
-    memcpy(out[1].bytes,driver->bytes,driver->size);
-    out[1].size = driver->size;
-    strcpy(out[1].path,"/bin/GCC.EXE");
-    // Transfer the unpack buffer to the caller instead of allocating another 35 MiB.
-    memmove(work->tar,cc->bytes,cc->size);
+    // CC1 comes first in the GCC archive. Transfer its unpack buffer without
+    // another 35 MiB allocation, after copying all other members out of it.
+    for (unsigned i = 0; i < work->count; ++i) {
+        Input *f = &work->files[i];
+        strcpy(out[i].path, package->outputs[i]);
+        out[i].size = f->size;
+        if (!i) continue;
+        out[i].bytes = HeapTryAlloc(f->size);
+        if (!out[i].bytes) {
+            while (--i) free(out[i].bytes);
+            return 0;
+        }
+        memcpy(out[i].bytes, f->bytes, f->size);
+    }
+    memmove(work->tar, work->files[0].bytes, out[0].size);
     out[0].bytes = work->tar;
     work->tar = NULL;
-    out[0].size = cc->size;
-    strcpy(out[0].path,"/bin/CC1.EXE");
-    return 2;
+    return work->count;
 }
 
 int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char *)) {
@@ -320,8 +344,9 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
     if (package->curses && (!media(&work->header,"C:/usr/include/curses.h") ||
                              !media(&work->library,"C:/usr/lib64/libpdcurses.a"))) return 0;
     work->count = work->used = 0;
-    unsigned limit = package->binary ? 14u<<20 : GZIP_LIMIT;
-    work->tarLimit = package->binary ? 36u<<20 : TAR_LIMIT;
+    int gcc = !strcmp(path, "/bin/GCC.EXE");
+    unsigned limit = gcc ? 14u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
+    work->tarLimit = gcc ? 36u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
     free(work->tar);
     free(work->gzip);
     work->tar = NULL;
@@ -339,7 +364,7 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
         progress("Checking files against the installer SHA-256 lock...");
         if (!unpack(a, length)) return 0;
     }
-    if (package->binary) return gccPair(out);
+    if (package->binary) return binaryFiles(package, out);
     strcpy(out->path,path);
     snprintf(message, sizeof(message), "Compiling %s in RAM with TinyCC...", path);
     progress(message);
