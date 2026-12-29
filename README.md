@@ -126,6 +126,52 @@ A blank disk has a zeroed first sector or an empty MBR without boot code.
 Existing populated MBR disks keep the primary partition planner. Extended
 partitions are unsupported.
 
+## Installing alongside Linux
+
+**Back up the entire disk and have Linux recovery media available.** Use
+the installation medium with Linux fully shut down. Before resizing, run
+`e2fsck -f` from Linux recovery on the unmounted ext partition. Avoid
+hibernation, encrypted containers, software RAID, LVM and shared disks.
+A power failure or write error during installation can still lose data.
+
+1. Boot in BIOS mode for a primary MBR Linux partition or UEFI mode for
+   GPT. Select the existing ext2, ext3 or ext4 partition and press **R**.
+   Enter its **new total size** in MiB. The starting sector stays fixed.
+   Growth requires adjacent free space. A star marks a pending size change.
+2. For a dual boot, move to an unused slot, press **C** to create an
+   installation area in the largest free gap, then press **I** on that area.
+   Leave another slot free for EFS. **D** deletes a partition.
+3. When Setup detects GRUB, choose **N** to keep GRUB first, **Y** to
+   replace its boot path, or **Q** to cancel. Review all changes before
+   accepting both disk warnings. A resize is committed with installation.
+4. **N** appends a FAT volume serial search and chainloader entry to the
+   existing GRUB configuration. Setup checks `/boot/grub/grub.cfg` and
+   `/boot/grub2/grub.cfg`, including separate boot partitions where these
+   paths start at `/grub` or `/grub2`. A later Linux GRUB regeneration can
+   remove the entry. Save the new stanza in the distribution's persistent
+   custom configuration before regenerating.
+5. **Y** adds **Linux** to the EFI64-DOS menu. BIOS saves the previous
+   MBR boot code in the new FAT reserved area and leaves the GRUB core
+   sectors in place. UEFI saves `EFI/<vendor>/grubx64.efi` as
+   `E64GRUB.EFI` in the same directory, writes `E64BOOT.CFG` on that
+   ESP and replaces the vendor loader. The menu locates the backup by GPT
+   partition GUID. Keep the Linux boot files and original ESP. Secure Boot
+   and custom loader names are unsupported. Firmware boot order is unchanged.
+
+Setup requires an identifiable loader for replacement and a single editable
+configuration for preservation. Ambiguous targets cancel the plan. The
+resizer supports clean, directly accessible filesystems with 1–4 KiB blocks.
+It rejects multi-mount protection, bigalloc, external journals and pending
+journal recovery. The in-memory write queue holds at most 65,536 sector
+writes and flush markers across all partitions. A large relocation can
+exceed that limit. In that case resize with Linux recovery tools first.
+Setup reopens the staged filesystem before committing and applies shrinks
+before allocating the freed space and growth after updating the table.
+
+The first build downloads SHA-256-pinned e2fsprogs 1.47.2 and builds the
+offline resize engine with the kernel disk adapter in `ext/`. For offline
+builds place the original archive at `<build>/installer/ext/e2fs.tar.xz`.
+
 ## Existing GPT disks
 
 Back up the disk first. Boot the installed system in UEFI mode. The installer
@@ -140,8 +186,8 @@ sectors from the end. Hybrid MBRs, bad checksums and overlaps stop installation.
 3. Press **I** on the new region or an existing partition you can erase.
    This replaces its contents with a dedicated 16 MiB ESP and an EFS volume.
    Allow at least 24 MiB and one additional free slot. Reserve 48 MiB or more for the full media profile with Java. Selecting either Java runtime file toggles both. Selecting a recognized
-   EFI64-DOS EFS pair reformats both volumes. Other ESPs are left alone unless
-   explicitly deleted. Whole-disk replacement is disabled on existing GPT.
+   EFI64-DOS EFS pair reformats both volumes. Other ESPs are preserved unless
+   explicitly deleted or selected for GRUB replacement. Whole-disk replacement is disabled on existing GPT.
 4. Review the disk, slot numbers, LBAs and removals. **Q** discards the plan.
    Edits take effect only when you confirm installation. The installer checks
    the original table again before writing and updates the backup GPT first.

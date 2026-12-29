@@ -78,3 +78,4 @@ else()
 endif()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/setup_version.h"
      CONTENT "#define SETUP_VERSION \"${EFI64DOS_SETUP_VERSION}\"\n")
+add_subdirectory(ext)

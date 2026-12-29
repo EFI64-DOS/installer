@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Built into the kernel. The userland API never exposes raw disk writes.
 #include "installer.h"
+#include "linux_setup.h"
 #include "online.h"
 #include "setup_version.h"
 #include <strings.h>
@@ -51,6 +52,11 @@ typedef struct {
     UINT32 capacity;
     char model[41], serial[21];
     Mbr original, plan;
+    int ext[GPT_COUNT], cfg, biosGrub, replace, linuxEsp;
+    UINT32 fatId;
+    Mbr savedGrub;
+    char grubPath[128], backupPath[128];
+    char linuxMenu[512];
     int esp, efs, gpt, existing, slots;
     UINT32 first;
     GptHeader header;
@@ -180,7 +186,7 @@ static int selectDisk(Target *t) {
             else
                 dialogLine(row, color, " %-5u %8u MiB    %-28.28s  %.20s", d, sectors / MIB, model, serial);
         }
-        if (!count) dialogLine(6, WARNING, " No disks detected. Connect an IDE, AHCI, VirtIO-SCSI or FireWire disk.");
+        if (!count) dialogLine(6, WARNING, " No disks detected. Connect a USB, IDE, AHCI, VirtIO-SCSI or FireWire disk.");
         dialogLine(7+rows, TITLE, "Setup will ask for confirmation before writing to the disk.");
         int c = key();
         if (c>=GUI_ROW+6 && c<GUI_ROW+6+(int)rows && first+c-GUI_ROW-6<count)
@@ -304,6 +310,10 @@ static void table(Target *t, int selected) {
                 }
                 name = label[0] ? label : "Other";
             }
+            if (t->ext[i] && a.type==t->before[i].type) {
+                snprintf(label,sizeof label,"ext%d%s",t->ext[i],a.count==t->before[i].count ? "" : "*");
+                name=label;
+            }
             char type[16];
             if (t->gpt) snprintf(type, sizeof type, "%s", name);
             else snprintf(type, sizeof type, "%02X %-8s", a.type, name);
@@ -345,7 +355,7 @@ static Part gap(Target *t) {
 static int pairedEsp(Target *t, int selected) {
     Part e = t->parts[selected];
     if (e.type != 0xea || e.count < 8 * MIB || e.count % 8 ||
-        (!t->existing && memcmp(t->original.code + 432, "EFI64BL1", 8)))
+        (!t->existing && !t->biosGrub && memcmp(t->original.code + 432, "EFI64BL1", 8)))
         return -1;
     int found = -1;
     for (int i = 0; i < t->slots; ++i) {
@@ -365,13 +375,170 @@ static int pairedEsp(Target *t, int selected) {
     return found;
 }
 
+// Only examine ESPs belonging to this exact disk and partition table.
+static void findEfiGrub(Target *t) {
+    static FsDirEntry dirs[64];
+    t->linuxEsp=-1;
+    if (!t->gpt) return;
+    for (int i=0;i<t->slots;i++) {
+        Part p=t->parts[i];
+        if (p.type!=0xef) continue;
+        int drive=FsFatPartition(t->disk,p.start,p.count);
+        if (drive<0) continue;
+        char path[128];
+        snprintf(path,sizeof path,"%c:/EFI",'A'+drive);
+        FsDirEntry root,loader;
+        if (!FsFindPath((CHAR8 *)path,&root)) continue;
+        unsigned count=FsListDir(&root,dirs,64);
+        for (unsigned j=0;j<count;j++) {
+            const char *dir=(char *)dirs[j].Name;
+            if (!dirs[j].IsDirectory || !*dir || *dir=='.') continue;
+            snprintf(path,sizeof path,"%c:/EFI/%s/GRUBX64.EFI",'A'+drive,dir);
+            if (!FsFindPath((CHAR8 *)path,&loader) || loader.IsDirectory) continue;
+            if (t->linuxEsp!=-1) { t->linuxEsp=-2; return; }
+            t->linuxEsp=i;
+            strcpy(t->grubPath,path);
+            snprintf(t->backupPath,sizeof t->backupPath,"%c:/EFI/%s/E64GRUB.EFI",'A'+drive,dir);
+        }
+    }
+}
+
+static void scanLinux(Target *t) {
+    memset(t->ext,0,sizeof t->ext);
+    t->cfg=-1;
+    t->biosGrub=t->replace=0;
+    t->savedGrub=t->original;
+    t->grubPath[0]=t->linuxMenu[0]=0;
+    findEfiGrub(t);
+    if (!t->gpt)
+        for (unsigned i=0;i+4<=sizeof t->original.code;i++)
+            if (!memcmp(t->original.code+i,"GRUB",4)) t->biosGrub=1;
+    for (int i=0;i<t->slots;i++) {
+        Part a=t->parts[i];
+        if (!t->gpt && a.type==0xef && a.count==ESP_SIZE &&
+            !memcmp(t->original.code+432,"EFI64BL1",8)) {
+            Mbr copy;
+            if (DiskReadSectors(t->disk,a.start+48,1,&copy) && copy.magic==0xaa55 &&
+                !memcmp(copy.signature,t->original.signature,6)) {
+                for (unsigned j=0;j+4<=sizeof copy.code;j++)
+                    if (!memcmp(copy.code+j,"GRUB",4)) {
+                        t->savedGrub=copy;
+                        t->biosGrub=1;
+                    }
+            }
+        }
+        if (a.type!=(t->gpt ? 1 : 0x83) || a.count<8) continue;
+        if (t->gpt && (t->entries[i].Attributes & (1ULL<<60))) continue;
+        int grub=0;
+        t->ext[i]=LinuxProbe(t->disk,a.start,a.count,&grub);
+        if (grub) t->cfg=t->cfg==-1 ? i : -2;
+        LinuxDiscard();
+        if (t->ext[i]) FsSerialPrintf("Setup: slot %d ext%d GRUB %d\n",i+1,t->ext[i],grub);
+    }
+}
+
+static int retained(Target *t, int i) {
+    return t->parts[i].type && t->before[i].type==t->parts[i].type &&
+           t->before[i].start==t->parts[i].start;
+}
+
+static void resizeLinux(Target *t, int s) {
+    if (!t->ext[s] || !retained(t,s)) {
+        notice("Select an existing plain Linux ext2, ext3 or ext4 partition.");
+        return;
+    }
+    Part *p=t->parts+s;
+    unsigned end=t->end;
+    for (int j=0;j<t->slots;j++) {
+        Part b=t->before[j], a=t->parts[j];
+        if (a.type && a.start>p->start && a.start<end) end=a.start;
+        if (b.type && b.start>p->start && b.start<end) end=b.start;
+    }
+    char label[68],buf[12],*tail;
+    unsigned max=(end-p->start)/MIB;
+    snprintf(label,sizeof label,"ext%d size in MiB (16-%u, e2fsck -f required): ",t->ext[s],max);
+    if (!prompt(label,buf,10)) return;
+    unsigned long n=strtoul(buf,&tail,10);
+    if (*tail || n<16 || n>max) notice("Invalid size or not enough adjacent free space.");
+    else p->count=n*MIB;
+}
+
+static int chooseGrub(Target *t) {
+    if (!t->biosGrub && !*t->grubPath && t->cfg==-1) return 1;
+    if (t->linuxEsp>=0) {
+        char config[32];
+        FsDirEntry f;
+        snprintf(config,sizeof config,"%c:/E64BOOT.CFG",*t->grubPath);
+        if (FsFindPath((CHAR8 *)config,&f) && FsFindPath((CHAR8 *)t->backupPath,&f)) {
+            notice("Existing Linux handoff found. Use Update to preserve both loaders.");
+            return 0;
+        }
+    }
+    page(2,"GRUB detected",14,"Y = Replace     N = Keep GRUB     Q = Cancel");
+    dialogLine(2,TITLE,"Overwrite GRUB on disk %u?",t->disk);
+    dialogLine(4,PANEL,"Yes   Start EFI64-DOS first. Linux starts the saved GRUB loader.");
+    dialogLine(6,PANEL,"No    Keep GRUB and append EFI64-DOS to Linux grub.cfg.");
+    dialogLine(8,WARNING,"Back up Linux first. Regenerating grub.cfg may remove the entry.");
+    int c=key();
+    if (c!='y' && c!='n') return 0;
+    t->replace=c=='y';
+    if ((!t->gpt && !t->biosGrub) || t->linuxEsp==-2 || (t->linuxEsp>=0 && !retained(t,t->linuxEsp)) ||
+        t->cfg==-2 || (t->cfg>=0 && !retained(t,t->cfg)) ||
+        (!t->replace && t->cfg<0) || (t->replace && !(t->gpt ? *t->grubPath : t->biosGrub))) {
+        notice("Cannot safely identify the Linux loader or config. Plan cancelled.");
+        return 0;
+    }
+    if (t->replace && t->gpt) {
+        FsDirEntry file;
+        UINT32 unit,total,available;
+        if (!FsFindPath((CHAR8 *)t->grubPath,&file) || file.FileSize<64 ||
+            file.FileSize>16*1024*1024 || !FsGetSpace(t->grubPath[0]-'A',&unit,&total,&available) ||
+            (UINT64)unit*512*available<file.FileSize+1024*1024) {
+            notice("Cannot reserve enough space for the GRUB backup on the ESP.");
+            return 0;
+        }
+        char path[32];
+        snprintf(path,sizeof path,"%c:/E64BOOT.CFG",*t->grubPath);
+        if (FsFindPath((CHAR8 *)path,&file) || FsFindPath((CHAR8 *)t->backupPath,&file)) {
+            notice("GRUB backup or E64BOOT.CFG already exists. Plan cancelled.");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int stageLinux(Target *t) {
+    char entry[320];
+    // FAT volume serial used by GRUB search, independent of disk ordering.
+    unsigned id=crc32(0,(Bytef *)t->serial,strlen(t->serial));
+    id=crc32(id,(Bytef *)&t->parts[t->esp].start,4);
+    id=crc32(id,t->gpt ? t->header.DiskGuid : t->original.signature,t->gpt ? 16 : 6);
+    t->fatId=id;
+    snprintf(entry,sizeof entry,
+        "\nmenuentry 'EFI64-DOS' {\n  insmod fat\n  insmod chain\n"
+        "  search --no-floppy --fs-uuid --set=root %04X-%04X\n  chainloader %s\n}\n",
+        id>>16,id&65535,t->gpt ? "/EFI/BOOT/BOOTX64.EFI" : "+1");
+    LinuxDiscard();
+    for (int i=0;i<t->slots;i++) {
+        if (!t->ext[i] || !retained(t,i)) continue;
+        Part p=t->parts[i], old=t->before[i];
+        const char *add=i==t->cfg && !t->replace ? entry : NULL;
+        if ((add || old.count!=p.count) && !LinuxStage(t->disk,p.start,old.count,p.count,add)) {
+            LinuxDiscard();
+            notice("Linux check failed. Run e2fsck -f offline and check free space.");
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int partition(Target *t) {
     int s = 0, created = -1;
     for (;;) {
         page(2, "Partition Setup", 19,
              "UP/DOWN or J/K = Move     I = Use selected region     Q = Discard plan");
         table(t, s);
-        dialogLine(11, TITLE, "C = Create in largest gap     D = Delete slot");
+        dialogLine(11, TITLE, "C = Create in largest gap   D = Delete   R = Resize ext2/3/4");
         dialogLine(12, TITLE, "%s", t->existing ? "N/P = Next or previous page" : "W = Use entire disk");
         dialogLine(17, TITLE, "Largest free region   %u MiB                 No changes written", gap(t).count / MIB);
         int paired = pairedEsp(t, s);
@@ -393,6 +560,7 @@ static int partition(Target *t) {
             s = (s + t->slots - 1) % t->slots;
         if (c == 'n') s = (s + 4) % t->slots;
         if (c == 'p') s = (s + t->slots - 4) % t->slots;
+        if (c == 'r') { resizeLinux(t,s); continue; }
         if (c == 'd') {
             memset(t->parts + s, 0, sizeof(Part));
             if (created == s)
@@ -435,6 +603,10 @@ static int partition(Target *t) {
             created = 0;
         }
         Part area = t->parts[s];
+        if (t->ext[s] && retained(t,s)) {
+            notice("Use R to resize, then C on an unused slot. D deletes Linux.");
+            continue;
+        }
         if (t->existing && area.type == 0xef) {
             notice("Delete the ESP slot explicitly before reusing its space.");
             continue;
@@ -509,7 +681,9 @@ static int confirm(Target *t) {
     do {
         page(4, "Confirm Installation", 19, "Q = Cancel");
         table(t, -1);
-        dialogLine(11, WARNING, "%s", t->existing ? "WARNING: Update both GPT copies. Unlisted partitions stay intact."
+        dialogLine(11, WARNING, "%s", t->replace ? "Replace GRUB and add Linux to the EFI64-DOS menu." :
+            t->cfg>=0 ? "Keep GRUB and append EFI64-DOS to grub.cfg." :
+            t->existing ? "Update both GPT copies."
             : t->gpt ? "WARNING: Write protective MBR, primary GPT and backup GPT."
                      : "WARNING: Replace MBR, active flags and boot sectors 1-48.");
         dialogLine(12, WARNING, "Format ESP #%d (LBA %u) and EFS #%d (LBA %u).",
@@ -517,6 +691,12 @@ static int confirm(Target *t) {
         int row = 13;
         for (; next < t->slots; ++next) {
             Part old = t->before[next];
+            if (t->ext[next] && retained(t,next) && old.count!=t->parts[next].count) {
+                if (row==17) break;
+                dialogLine(row++,WARNING,"Resize ext%d #%d from %u to %u MiB",t->ext[next],next+1,
+                           old.count/MIB,t->parts[next].count/MIB);
+                continue;
+            }
             if (!old.type || (next != t->esp && next != t->efs && t->parts[next].type)) continue;
             if (row == 17) break;
             dialogLine(row++, PANEL, "Remove old slot %d  LBA %u  sectors %u", next+1, old.start, old.count);
@@ -590,8 +770,10 @@ static void runSetup(int uefi, int features) {
             continue;
         }
         memcpy(t.before,t.parts,sizeof t.parts);
-        if (!maintenance(&t) && partition(&t))
+        scanLinux(&t);
+        if (!maintenance(&t) && partition(&t) && chooseGrub(&t) && stageLinux(&t))
             deploy(&t);
+        LinuxDiscard();
     }
     bkgdset(' ');
     attrset(A_NORMAL);
@@ -1048,7 +1230,7 @@ static unsigned wordAt(const UINT8 *p) {
 
 // Work on the private ESP snapshot only. The source medium remains bootable
 // with its installation option. Accept the FAT16 layout produced by the builder.
-static int installedMenu(UINT8 *esp) {
+static int installedMenu(UINT8 *esp, Target *t) {
     enum { FAT = 49, ROOT = FAT + 2*128, DATA = ROOT + 32, CLUSTER = 1024 };
     if (wordAt(esp+11) != 512 || esp[13] != 2 || wordAt(esp+14) != FAT ||
         esp[16] != 2 || wordAt(esp+17) != 512 || wordAt(esp+22) != 128) return 0;
@@ -1072,6 +1254,24 @@ static int installedMenu(UINT8 *esp) {
             if (cluster < 0xfff8) return 0;
             xml[size] = 0;
             if (!pass && !filterMenu(xml, size)) return 0;
+            if (!pass && t->replace) {
+                char guid[64]={0};
+                if (t->gpt) {
+                    strcpy(guid,"<string>");
+                    for (int k=0;k<16;k++)
+                        snprintf(guid+8+2*k,3,"%02X",t->entries[t->linuxEsp].UniqueGuid[k]);
+                    strcpy(guid+40,"</string>");
+                }
+                int len=snprintf(t->linuxMenu,sizeof t->linuxMenu,
+                    "<plist><dict><key>KernelPath</key><string>/KERNEL.EXE</string>"
+                    "<key>Entries</key><array><dict><key>Title</key><string>EFI64-DOS</string></dict>"
+                    "<dict><key>Title</key><string>Linux</string><key>Commands</key>"
+                    "<array><string>chain-grub</string><string>%s</string>%s</array></dict></array></dict></plist>",
+                    t->gpt ? t->backupPath+2 : "bios",guid);
+                if (len<1 || (unsigned)len>=sizeof t->linuxMenu || (unsigned)len>size) return 0;
+                memset(xml,' ',size);
+                memcpy(xml,t->linuxMenu,len);
+            }
         }
         return 1;
     }
@@ -1119,7 +1319,8 @@ static int prepare(Target *t, Source *src) {
                6) ||
         memcmp(vbr + 446, "EFS1", 4))
         return 0;
-    if (!installedMenu(vbr)) return 0;
+    if (!installedMenu(vbr,t)) return 0;
+    if (t->cfg>=0 && !t->replace) memcpy(vbr+39,&t->fatId,4);
     UINT16 targetSize = ESP_SIZE;
     efsOffset = ESP_SIZE;
     memcpy(vbr + 19, &targetSize, sizeof targetSize);
@@ -1132,6 +1333,22 @@ static int prepare(Target *t, Source *src) {
         memcpy(t->plan.code + 432, "EFI64BL1", 8);
         t->plan.magic = 0xaa55;
         memcpy(t->plan.p,t->parts,sizeof t->plan.p);
+        if (t->replace) {
+            // Stage two lives in the new ESP. GRUB core.img keeps its LBAs.
+            UINT32 stage=t->parts[t->esp].start+1;
+            int found=0;
+            for (int i=0;i<=416;i++)
+                if (!memcmp(t->plan.code+i,"\x10\0\x30\0\0\x7e\0\0\1\0\0\0\0\0\0\0",16)) {
+                    memcpy(t->plan.code+i+8,&stage,4);
+                    ++found;
+                }
+            if (found!=1) return 0;
+            memcpy(vbr+48*512,&t->savedGrub,440);
+            memcpy(vbr+48*512+440,(UINT8 *)&t->plan+440,72);
+        } else if (t->cfg>=0) {
+            memcpy(t->plan.code,t->savedGrub.code,440);
+            for (int i=0;i<4;i++) t->plan.p[i].active=retained(t,i) ? t->before[i].active : 0;
+        }
     }
     UINT32 hidden = t->parts[t->esp].start;
     memcpy(vbr + 28, &hidden, 4);
@@ -1252,6 +1469,7 @@ static int commitGpt(Target *t) {
     for (int i = 0; i < t->slots; ++i) {
         Part p = t->parts[i];
         if (i != t->esp && i != t->efs) {
+            if (t->ext[i] && retained(t,i)) entries[i].LastLba=(UINT64)p.start+p.count-1;
             if (t->before[i].type && !p.type) memset(&entries[i],0,sizeof entries[i]);
             continue;
         }
@@ -1285,6 +1503,58 @@ static int commitGpt(Target *t) {
     Mbr protective = {.magic = 0xaa55};
     protective.p[0] = (Part){0, {0,2,0}, 0xee, {255,255,255}, 1, t->capacity - 1};
     return writeVerified(t, 0, 1, &protective) && DiskFlush(t->disk);
+}
+
+static int newEspFile(const char *path,const void *data,unsigned size) {
+    FsDirEntry f;
+    if (FsFindPath((CHAR8 *)path,&f) || !FsCreatePath((CHAR8 *)path,0,&f) ||
+        !FsWriteFile(&f,data,size) || !FsFlushWrites()) return 0;
+    UINT8 *check=HeapTryAlloc(size);
+    int ok=check && FsReadFile(&f,check,size)==size && !memcmp(data,check,size);
+    free(check);
+    return ok;
+}
+
+// Use the validated builder FAT16 layout. The original firmware boot
+// path stays valid, including on machines that boot through a vendor shim.
+static int replaceEfi(Target *t,Source *src) {
+    UINT8 *esp=src->esp;
+    UINT8 *item=esp+337*512+1024+64;
+    UINT32 size;
+    memcpy(&size,item+28,4);
+    if (memcmp(item,"BOOTX64 EFI",11) || !size || size>512*1024) return 0;
+    UINT8 *image=HeapTryAlloc(size);
+    if (!image) return 0;
+    unsigned cl=wordAt(item+26);
+    int ok=0;
+    for (unsigned n=0;n<size;n+=1024) {
+        if (cl<2 || cl-2>=(src->espSectors-337)/2) goto done;
+        memcpy(image+n,esp+337*512+(cl-2)*1024,size-n<1024 ? size-n : 1024);
+        cl=wordAt(esp+49*512+2*cl);
+    }
+    if (cl<0xfff8 || size<64 || memcmp(image,"MZ",2)) goto done;
+    char path[32];
+    snprintf(path,sizeof path,"%c:/E64BOOT.CFG",*t->grubPath);
+    FsDirEntry f;
+    if (!FsFindPath((CHAR8 *)t->grubPath,&f) || !f.FileSize || f.FileSize>16*1024*1024) goto done;
+    unsigned bytes=f.FileSize;
+    UINT8 *old=HeapTryAlloc(bytes);
+    if (!old) goto done;
+    if (FsReadFile(&f,old,bytes)==bytes && bytes>=64 && !memcmp(old,"MZ",2) &&
+        newEspFile(t->backupPath,old,bytes) && newEspFile(path,t->linuxMenu,strlen(t->linuxMenu)) &&
+        DiskFlush(t->disk)) {
+        ok=FsWriteFile(&f,image,size) && FsFlushWrites() && DiskFlush(t->disk) &&
+           FsReadFile(&f,esp,size)==size && !memcmp(image,esp,size);
+        if (!ok) {
+            FsWriteFile(&f,old,bytes);
+            FsFlushWrites();
+            DiskFlush(t->disk);
+        }
+    }
+    free(old);
+done:
+    free(image);
+    return ok;
 }
 
 static int install(Target *t, Source *src) {
@@ -1321,10 +1591,10 @@ static int install(Target *t, Source *src) {
     }
     if (t->gpt) {
         progress("Writing and verifying backup and primary GPT...");
-        return commitGpt(t);
+        return commitGpt(t) && (!t->replace || replaceEfi(t,src));
     }
     progress("Writing BIOS loader and committing the partition table...");
-    return writeVerified(t, 1, 48, src->esp + 512) && DiskFlush(t->disk) &&
+    return (t->replace || t->cfg>=0 || writeVerified(t, 1, 48, src->esp + 512)) && DiskFlush(t->disk) &&
            writeVerified(t, 0, 1, &t->plan) && DiskFlush(t->disk);
 }
 
@@ -1357,7 +1627,11 @@ static void deploy(Target *t) {
             notice("Source, space or target check failed. No installation writes.");
         return;
     }
-    int ok = install(t, &src);
+    progress("Applying Linux filesystem changes...");
+    // Shrink before reusing space. Grow only after committing the larger
+    // partition so an interrupted installation never truncates a grown FS.
+    int ok = LinuxCommit(t->disk,0) && install(t,&src) && LinuxCommit(t->disk,1);
+    LinuxDiscard();
     finish(t, ok);
 }
 
@@ -1625,7 +1899,7 @@ static int maintenance(Target *t) {
             if (!t->gpt)
                 for (int j = 0; j < t->slots; ++j)
                     t->parts[j].active = j == t->esp ? 0x80 : 0;
-            deploy(t);
+            if (chooseGrub(t) && stageLinux(t)) deploy(t);
             return 1;
         }
     }

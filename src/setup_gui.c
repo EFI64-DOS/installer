@@ -4,6 +4,7 @@
 #include "os_api.h"
 #include "console_glyphs.h"
 #include "setup_gui.h"
+#include "gui_cursors.h"
 #include <string.h>
 
 extern OsFramebuffer ConsoleFramebuffer(void);
@@ -11,7 +12,7 @@ static OsFramebuffer fb;
 static int left,top,pitch,mx,my,buttons,bar,step,rowOffset;
 enum { WIDTH=616, FACE=0xc0c0c0, LIGHT=0xffffff, DARK=0x404040, BLUE=0x000080 };
 static struct { int x,y,w,h,key; } hits[40];
-static int count;
+static int count,dragging;
 
 static unsigned pixel(unsigned rgb) {
     if (!fb.redFirst) return rgb;
@@ -77,6 +78,10 @@ void GuiSetupFooter(const char *keys) {
     } else if (strstr(keys,"Restart")) button(x,"Restart",'r');
     else if (strstr(keys,"any key")) button(x,"OK",'\n');
     else if (strstr(keys,"ENTER")) button(x,"Continue",'\n');
+    if (strstr(keys,"Y = Replace")) {
+        button(x,"Yes",'y');
+        button(x+80,"No",'n');
+    }
     if (strstr(keys,"UP/DOWN")) {
         button(x+96,"Up",'k');
         button(x+144,"Down",'j');
@@ -85,6 +90,7 @@ void GuiSetupFooter(const char *keys) {
         button(x,"Use slot",'i');
         button(x+208,"Create",'c');
         button(x+284,"Delete",'d');
+        hit(left+364,top+28+10*pitch,196,pitch,'r');
 
     }
     if (strstr(keys,"P =")) button(x,"Partitions",'p');
@@ -143,18 +149,33 @@ void GuiSetupProgress(unsigned done,unsigned total) {
     fill(left+21,y+1,574ull*done/total,14,BLUE);
 }
 
+static int hitAtMouse(void) {
+    for (int i=count-1;i>=0;i--)
+        if (mx>=hits[i].x && mx<hits[i].x+hits[i].w &&
+            my>=hits[i].y && my<hits[i].y+hits[i].h) return hits[i].key;
+    return 0;
+}
+
 static void cursor(int show) {
-    static uint32_t saved[16][12];
-    for (int y=0;y<16;y++) for (int x=0;x<12;x++) {
-        if (x>y || (y>10 && x!=y-5 && x!=y-6)) continue;
-        volatile uint32_t *p=fb.pixels+(my+y)*fb.stride+mx+x;
+    static uint32_t saved[POINTER_SIZE][POINTER_SIZE];
+    static const Pointer *shape;
+    if (show) {
+        int key=hitAtMouse();
+        shape=dragging ? &pointerDrag : key==GUI_DRAG ? &pointerGrab :
+              key ? &pointerLink : &pointerArrow;
+    }
+    // Restore the exact shape previously drawn, even if capture changed.
+    for (int y=0;y<POINTER_SIZE;y++) for (int x=0;x<POINTER_SIZE;x++) {
+        unsigned shade=shape->pixels[y][x];
+        int px=mx+x-shape->hotX,py=my+y-shape->hotY;
+        if (!shade || (unsigned)px>=fb.width || (unsigned)py>=fb.height) continue;
+        volatile uint32_t *p=fb.pixels+py*fb.stride+px;
         if (show) {
             saved[y][x]=*p;
-            *p=(!x || x==y || y==10) ? 0 : LIGHT;
+            *p=pixel(pointerColor(shade));
         } else *p=saved[y][x];
     }
 }
-
 
 // The two setup types differ only in how the component list is selected.
 int GuiSetupMode(void) {
@@ -182,7 +203,7 @@ int GuiSetupMode(void) {
     }
 }
 
-static int trackTop,travel,thumbTop,dragOffset,dragging,scrollLimit;
+static int trackTop,travel,thumbTop,dragOffset,scrollLimit;
 
 void GuiSetupScroll(unsigned first,unsigned total) {
     if (total<=11) return;
@@ -261,10 +282,11 @@ int GuiSetupKey(void) {
             my+=dy;
             if (mx<0) mx=0;
             if (my<0) my=0;
-            if (mx>(int)fb.width-12) mx=fb.width-12;
-            if (my>(int)fb.height-16) my=fb.height-16;
+            if (mx>(int)fb.width-1) mx=fb.width-1;
+            if (my>(int)fb.height-1) my=fb.height-1;
             cursor(1);
         }
+        int wasDragging=dragging;
         if (!(state&1)) dragging=0;
         if (dragging) {
             int pos=my-dragOffset-trackTop;
@@ -273,16 +295,17 @@ int GuiSetupKey(void) {
             int first=(pos*scrollLimit+travel/2)/travel;
             if (trackTop+first*travel/scrollLimit!=thumbTop)
                 result=GUI_SCROLL+first;
-        } else if ((state&1) && !(buttons&1))
-            for (int i=count-1;i>=0;i--)
-                if (mx>=hits[i].x && mx<hits[i].x+hits[i].w &&
-                    my>=hits[i].y && my<hits[i].y+hits[i].h) {
-                    if (hits[i].key==GUI_DRAG) {
-                        dragging=1;
-                        dragOffset=my-thumbTop;
-                    } else result=hits[i].key;
-                    break;
-                }
+        } else if ((state&1) && !(buttons&1)) {
+            int key=hitAtMouse();
+            if (key==GUI_DRAG) {
+                dragging=1;
+                dragOffset=my-thumbTop;
+            } else if (key) result=key;
+        }
+        if (wasDragging!=dragging) {
+            cursor(0);
+            cursor(1);
+        }
         buttons=state;
         __asm__ volatile("pause");
     }
