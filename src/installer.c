@@ -561,6 +561,7 @@ enum { USERLAND_COUNT = sizeof userlandFiles / sizeof *userlandFiles };
 
 typedef struct {
     UINT8 *esp;
+    unsigned espSectors;
     File files[MENU_LIMIT + 4 + PACKAGE_LIMIT + USERLAND_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
@@ -951,21 +952,26 @@ static int prepare(Target *t, Source *src) {
     progress("Reading firmware loader and boot menu...");
     // El Torito media use a smaller FAT16 volume to leave room for EFS.
     // Both profiles reserve the same FAT and root directory sectors.
-    src->esp = calloc(ESP_SIZE, 512);
-    UINT8 *vbr = src->esp;
-    if (!vbr || !FsReadEsp(0, CHUNK, vbr)) return 0;
-    unsigned sourceSize = wordAt(vbr + 19);
+    UINT8 first[512];
+    if (!FsReadEsp(0, 1, first)) return 0;
+    unsigned sourceSize = wordAt(first + 19);
     UINT32 efsOffset;
-    memcpy(&efsOffset, vbr + 450, sizeof efsOffset);
+    memcpy(&efsOffset, first + 450, sizeof efsOffset);
     if ((sourceSize != ESP_SIZE && sourceSize != 6 * MIB && sourceSize != 9 * MIB / 2) ||
         efsOffset != sourceSize)
         return 0;
-    for (unsigned i = CHUNK; i < sourceSize; i += CHUNK) {
+    // The ISO ESP is only 4.5 MiB. Snapshot the real sectors and emit
+    // the empty tail in chunks instead of reserving 16 MiB contiguously.
+    src->espSectors = sourceSize;
+    src->esp = HeapTryAlloc(sourceSize * 512);
+    UINT8 *vbr = src->esp;
+    if (!vbr) return 0;
+    for (unsigned i = 0; i < sourceSize; i += CHUNK) {
         if (!FsReadEsp(i, CHUNK, vbr + i * 512))
             return 0;
         if ((i + CHUNK) % MIB == 0) meter("MiB read", (i+CHUNK)/MIB, sourceSize/MIB);
     }
-    if (memcmp(vbr + 432, "EFI64VB1", 8) ||
+    if (memcmp(first, vbr, 512) || memcmp(vbr + 432, "EFI64VB1", 8) ||
         memcmp(vbr + 510,
                "\x55\xaa"
                "E64S",
@@ -1145,8 +1151,10 @@ static int install(Target *t, Source *src) {
 
     meter("MiB verified", 0, ESP_SIZE/MIB);
     progress("Writing and verifying the FAT16 EFI system partition...");
+    static UINT8 zero[CHUNK * 512];
     for (UINT32 i = 0; i < ESP_SIZE; i += CHUNK) {
-        if (!writeVerified(t, t->parts[t->esp].start + i, CHUNK, src->esp + i * 512))
+        UINT8 *chunk = i < src->espSectors ? src->esp + i * 512 : zero;
+        if (!writeVerified(t, t->parts[t->esp].start + i, CHUNK, chunk))
             return 0;
         if ((i + CHUNK) % MIB == 0) meter("MiB verified", (i+CHUNK)/MIB, ESP_SIZE/MIB);
     }

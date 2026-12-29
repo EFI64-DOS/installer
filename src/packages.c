@@ -306,23 +306,26 @@ static int binaryFiles(const Package *package, PackageFile *out) {
             h->entry_offset >= h->file_size || h->reloc_offset != sizeof(*h)+h->file_size ||
             h->reloc_offset + (uint64_t)h->reloc_count*8 != f->size) return 0;
     }
-    // CC1 comes first in the GCC archive. Transfer its unpack buffer without
-    // another 35 MiB allocation, after copying all other members out of it.
+    // Transfer the unpack buffer only for a large first member (CC1).
+    // Keeping it for the small startup library would pin 12 MiB until reboot.
+    int transfer = work->files[0].size > work->tarLimit / 2;
     for (unsigned i = 0; i < work->count; ++i) {
         Input *f = &work->files[i];
         strcpy(out[i].path, package->outputs[i]);
         out[i].size = f->size;
-        if (!i) continue;
+        if (!i && transfer) continue;
         out[i].bytes = HeapTryAlloc(f->size);
         if (!out[i].bytes) {
-            while (--i) free(out[i].bytes);
+            for (unsigned j = transfer; j < i; ++j) free(out[j].bytes);
             return 0;
         }
         memcpy(out[i].bytes, f->bytes, f->size);
     }
-    memmove(work->tar, work->files[0].bytes, out[0].size);
-    out[0].bytes = work->tar;
-    work->tar = NULL;
+    if (transfer) {
+        memmove(work->tar, work->files[0].bytes, out[0].size);
+        out[0].bytes = work->tar;
+        work->tar = NULL;
+    }
     return work->count;
 }
 
