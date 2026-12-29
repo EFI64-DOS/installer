@@ -975,28 +975,20 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         if (!strcmp(items[i].path, "/usr/bin/SETUP.EXE")) hasSetup = 1;
     }
     if (!hasUserland || !hasSetup || !hasInit) return 0;
-    int tls=-1;
+    int hasProvider=0;
     for (unsigned i=0;i<count;i++) {
-        if (!strcmp(items[i].path,"/bin/OPENSSL.EXE") || !strcmp(items[i].path,"/bin/MBEDTLS.EXE")) {
-            if (tls>=0) return 0;
-            tls=i;
-        }
+        if (strcmp(items[i].path,"/bin/OPENSSL.EXE")) continue;
+        if (hasProvider) return 0;
+        hasProvider=items[i].required=items[i].selected=1;
     }
-    if (update && tls>=0)
-        items[tls].selected = present(targetFs, "/bin/OPENSSL.EXE") ||
-                              !present(targetFs, "/bin/MBEDTLS.EXE");
-    if (!features && tls>=0 && !strcmp(items[tls].path,"/bin/MBEDTLS.EXE")) {
-        items[tls].path="/bin/OPENSSL.EXE";
-        items[tls].selected=0;
-        items[tls].required=0;
+    if (!features && !hasProvider) {
+        if (count==MENU_LIMIT) return 0;
+        items[count++]=(Item){"/bin/OPENSSL.EXE",1,1,0,0};
     }
     if (features) {
-        PackageProvider(tls>=0 && !strcmp(items[tls].path,"/bin/OPENSSL.EXE"));
-        tls=-1;
         unsigned n = 0;
         for (unsigned i = 0; i < count; ++i)
-            if (items[i].remote || (targetFs && !items[i].required &&
-                strcmp(items[i].path, "/bin/OPENSSL.EXE") && strcmp(items[i].path, "/bin/MBEDTLS.EXE")))
+            if (items[i].remote || (targetFs && !items[i].required))
                 items[n++] = items[i];
         count = n;
         if (!count) {
@@ -1041,7 +1033,6 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
-                 (int)i==tls ? (items[i].selected ? "OpenSSL (clear to use Mbed TLS)" : "OpenSSL (Mbed TLS will be installed)") :
                  !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C compiler (35 MiB)" :
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
@@ -1076,17 +1067,6 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
                 int other = (int)cursor == java ? library : java;
                 if (!features || !items[other].installed) items[other].selected = items[cursor].selected;
             }
-        }
-    }
-    if (!features) {
-        if (tls>=0) {
-            PackageProvider(items[tls].selected);
-            if (!items[tls].selected) items[tls].path="/bin/MBEDTLS.EXE";
-            items[tls].selected=1;
-        } else {
-            PackageProvider(0);
-            if (count==MENU_LIMIT) return 0;
-            items[count++]=(Item){"/bin/MBEDTLS.EXE",1,1,0,0};
         }
     }
     page(features ? 0 : 3, "Preparing Components", 10, "Please wait while Setup prepares the selected files.");

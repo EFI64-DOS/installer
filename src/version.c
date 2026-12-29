@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #include "efs.h"
-#include <mbedtls/sha256.h>
+#include "offline_hash.h"
 
 // These installer releases predate the on-disk version marker.
 // These are exact KERNEL.EXE fingerprints, used only for display.
@@ -19,18 +19,17 @@ const char *SetupLegacyVersion(Efs *fs) {
     unsigned i = 0;
     while (i < sizeof kernels / sizeof *kernels && kernels[i].size != inode.size_bytes) ++i;
     if (i == sizeof kernels / sizeof *kernels) return unknown;
-    mbedtls_sha256_context hash;
+    struct sha256 hash;
     uint8_t block[8192], digest[32];
-    mbedtls_sha256_init(&hash);
-    int ok = !mbedtls_sha256_starts(&hash, 0);
+    sha256_init(&hash);
+    int ok = 1;
     for (unsigned pos = 0; ok && pos < inode.size_bytes;) {
         size_t n;
-        ok = !efs_read(fs, "/KERNEL.EXE", pos, block, sizeof block, &n) && n &&
-             !mbedtls_sha256_update(&hash, block, n);
+        ok = !efs_read(fs, "/KERNEL.EXE", pos, block, sizeof block, &n) && n;
+        if (ok) sha256_update(&hash, block, n);
         if (ok) pos += n;
     }
-    ok = ok && !mbedtls_sha256_finish(&hash, digest);
-    mbedtls_sha256_free(&hash);
+    if (ok) sha256_sum(&hash, digest);
     if (!ok) return unknown;
     const char *hex = "0123456789abcdef";
     for (unsigned j = 0; j < sizeof digest; ++j)

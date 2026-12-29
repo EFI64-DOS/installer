@@ -21,7 +21,6 @@ set(SETUP_PROFILE "${CMAKE_CURRENT_BINARY_DIR}/NETWORK.LST" PARENT_SCOPE)
 set(INSTALLER_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/INSTALL.LST" CACHE FILEPATH
     "File selection for installation media")
 
-prepare_source(MbedTLS Mbed-TLS/mbedtls 0bebf8b8c7f07abe3571ded48a11aa907a1ffb20 library/ssl_tls.c)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cacert.pem")
     set(TLS_ROOTS "${CMAKE_CURRENT_SOURCE_DIR}/cacert.pem" CACHE FILEPATH "Mozilla CA bundle")
 else()
@@ -35,14 +34,6 @@ add_custom_command(OUTPUT "${bundle}"
         "${mozilla}/certdata.txt" "${mozilla}/blacklist.txt" VERBATIM)
 target_include_directories(KERNEL.EXE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_custom_target(tls-roots DEPENDS "${bundle}")
-# Only hashes, PBKDF2 and constant-time primitives for offline kernel operations.
-file(GLOB crypto_sources CONFIGURE_DEPENDS upstream/library/*.c)
-add_library(account_crypto STATIC ${crypto_sources})
-target_compile_definitions(account_crypto PUBLIC MBEDTLS_CONFIG_FILE="account_crypto.h")
-target_include_directories(account_crypto PUBLIC tls upstream/include)
-target_link_libraries(account_crypto PRIVATE kernel_platform)
-target_compile_options(account_crypto PRIVATE -O2 -U_MSC_VER -Wno-macro-redefined)
-target_link_libraries(KERNEL.EXE PRIVATE account_crypto)
 target_sources(KERNEL.EXE PRIVATE src/download.c)
 target_sources(KERNEL.EXE PRIVATE src/packages.c src/version.c src/online.c)
 set_source_files_properties(src/packages.c src/version.c src/online.c TARGET_DIRECTORY KERNEL.EXE PROPERTIES COMPILE_OPTIONS "-U_MSC_VER")

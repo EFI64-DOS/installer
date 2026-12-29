@@ -62,7 +62,7 @@ identifies the BusyBox bundle.
 
 Update leaves the ESP, partition tables, home directories, account databases,
 existing runit and service scripts, DEMO.C and separately downloaded programs
-in place. It keeps the installed TLS provider and creates missing system
+in place. It installs the required OpenSSL service and creates missing system
 directories and library links. It can also reapply the same build. The media
 determines the target version, so check it before confirming. Media updates work offline.
 
@@ -229,7 +229,7 @@ Leave GitHub entries unchecked for an offline install.
 With a selection, the guest obtains a DHCP lease, resolves names, sets UTC
 from pool.ntp.org and connects to codeload.github.com over TLS 1.2 or later using
 the configured CA bundle, including ISRG X1/X2. Provide RDRAND, DNS, UDP 123 and HTTPS access.
-Setup starts a short-lived Ring 3 TLS process per request. Leave OpenSSL checked to install /bin/OPENSSL.EXE or clear it to install /bin/MBEDTLS.EXE. The installed manifest records only the chosen service. Failed certificate checks abort the download.
+Setup requires `/bin/OPENSSL.EXE` and both OpenSSL shared libraries under `/usr/lib64`. For each HTTPS request it launches the isolated Ring 3 helper. The helper creates a private Unix-domain socket pair for the plaintext HTTP request and response. Failed certificate checks abort the download.
 The installer checks the ordered source paths, lengths and bytes against
 pinned SHA-256 hashes before compiling in RAM. Download or build failure
 stops preparation before disk writes. Review the final disk selection.

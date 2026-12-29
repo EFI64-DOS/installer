@@ -1,6 +1,6 @@
 # The image builder always inserts the configured kernel first.
 # ? permits the build to omit a file absent from this media configuration.
-+ /bin/OPENSSL.EXE
+! /bin/OPENSSL.EXE
 + /bin/JAVA.EXE
 + /classpath.jar
 ?+ /bin/DMESG.EXE

@@ -9,7 +9,7 @@
 #include "ntp.h"
 #include "clock.h"
 #include "ip_stack.h"
-#include <mbedtls/sha256.h>
+#include "offline_hash.h"
 #include <zlib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -110,9 +110,8 @@ static int unpack(const Archive *a, size_t length) {
     if (rc != Z_STREAM_END) return 0;
     work->used += z.total_out;
     uint8_t *end = tar + z.total_out;
-    mbedtls_sha256_context hash;
-    mbedtls_sha256_init(&hash);
-    if (mbedtls_sha256_starts(&hash,0)) goto bad_digest;
+    struct sha256 hash;
+    sha256_init(&hash);
     for (const char *name = a->paths; *name;) {
         const char *space = strchr(name, ' ');
         if (!space || work->count >= MAX_FILES) goto bad_digest;
@@ -131,9 +130,9 @@ static int unpack(const Archive *a, size_t length) {
                 strcpy(file->name, base ? base + 1 : rel);
                 file->bytes = p + 512;
                 file->size = size;
-                if (mbedtls_sha256_update(&hash, (uint8_t *)rel, n+1) ||
-                    mbedtls_sha256_update(&hash, (uint8_t *)&file->size, 4) ||
-                    mbedtls_sha256_update(&hash, file->bytes, file->size)) goto bad_digest;
+                sha256_update(&hash, (uint8_t *)rel, n+1);
+                sha256_update(&hash, (uint8_t *)&file->size, 4);
+                sha256_update(&hash, file->bytes, file->size);
                 break;
             }
             p += 512 + padded;
@@ -142,15 +141,13 @@ static int unpack(const Archive *a, size_t length) {
         name = space + 1;
     }
     uint8_t digest[32];
-    if (mbedtls_sha256_finish(&hash,digest)) goto bad_digest;
-    mbedtls_sha256_free(&hash);
+    sha256_sum(&hash,digest);
     const char *hex = "0123456789abcdef";
     for (int i = 0; i < 32; i++)
         if (a->digest[2*i] != hex[digest[i] >> 4] || a->digest[2*i+1] != hex[digest[i] & 15])
             return 0;
     return 1;
 bad_digest:
-    mbedtls_sha256_free(&hash);
     return 0;
 }
 
@@ -232,10 +229,7 @@ static OsApi compilerApi = {
     .GetChar = noChar, .Print = logText
 };
 
-static const char *providerPath;
-void PackageProvider(int openssl) {
-    providerPath=openssl ? "C:/bin/OPENSSL.EXE" : "C:/bin/MBEDTLS.EXE";
-}
+static const char providerPath[]="C:/bin/OPENSSL.EXE";
 static int streamClose(int fd) { return 0; }
 static off_t streamSeek(int fd,off_t delta,int how) { return fail(ESPIPE); }
 static int streamStat(int fd,struct stat *out) { return fail(EBADF); }
@@ -342,7 +336,7 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
         work = HeapTryAlloc(sizeof(*work));
         if (!work) return 0;
         memset(work,0,sizeof(*work));
-        if (!providerPath || !media(&work->provider,providerPath) || !media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
+        if (!media(&work->provider,providerPath) || !media(&work->compiler, "C:/bin/TCC.EXE")) return 0;
     }
     if (package->curses && (!media(&work->header,"C:/usr/include/curses.h") ||
                              !media(&work->library,"C:/usr/lib64/libpdcurses.a"))) return 0;

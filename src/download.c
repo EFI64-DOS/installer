@@ -125,7 +125,7 @@ static int body(uint8_t *buf, size_t len, size_t *size) {
 
 // Only one exchange runs at a time. Its synchronous child has access to
 // these three bounded streams, never to arbitrary sockets or mounted files.
-enum { TCP_STREAM=40, RANDOM_STREAM, DATA_STREAM, CA_STREAM };
+enum { TCP_STREAM=40, RANDOM_STREAM, CA_STREAM };
 typedef struct {
     Stream tcp;
     uint8_t *roots;
@@ -142,7 +142,6 @@ int TlsOpen(const char *path,int flags,...) {
     if (!strcmp(path,"/ipc/tcp")) return TCP_STREAM;
     if (!strcmp(path,"/ipc/random")) return RANDOM_STREAM;
     if (!strcmp(path,"/ipc/ca")) return CA_STREAM;
-    if (!strcmp(path,"/ipc/data")) return DATA_STREAM;
     return -1;
 }
 _READ_WRITE_RETURN_TYPE TlsRead(int fd,void *buf,size_t n) {
@@ -156,25 +155,31 @@ _READ_WRITE_RETURN_TYPE TlsRead(int fd,void *buf,size_t n) {
     }
     if (fd==TCP_STREAM) return receiveBytes(&active->tcp,buf,n);
     if (fd==RANDOM_STREAM && n<=4096) return DevRandom(buf,n);
-    if (fd!=DATA_STREAM || n<active->pending) return -1;
-    size_t len=active->pending;
-    memcpy(buf,active->request,len);
-    active->pending=0;
-    return len;
+    return -1;
 }
 _READ_WRITE_RETURN_TYPE TlsWrite(int fd,const void *buf,size_t n) {
     if (!active || !n) return 0;
     if (fd==TCP_STREAM) return sendBytes(&active->tcp,buf,n);
-    if (fd!=DATA_STREAM) return -1;
-    if (n>active->capacity-active->used) {
+    return -1;
+}
+
+static int responseBytes(const void *buf,size_t n) {
+    if (!active || active->overflow) return 0;
+    if (n>active->capacity-active->used ||
+        (active->consume && !active->consume(buf,n))) {
         active->overflow=1;
-        return -1;
+        return 0;
     }
-    if (active->consume) {
-        if (!active->consume(buf,n)) { active->overflow=1; return -1; }
-    } else memcpy(active->response+active->used,buf,n);
+    if (!active->consume) memcpy(active->response+active->used,buf,n);
     active->used+=n;
-    return n;
+    return 1;
+}
+
+int TlsSocketPair(UserFd *files) {
+    if (!active || !active->pending) return -1;
+    int fd=FdUnixPair(files,active->request,active->pending,responseBytes);
+    if (fd>=0) active->pending=0;
+    return fd;
 }
 
 static int busy;
@@ -215,7 +220,7 @@ static int transfer(Exchange *x,const char *host,uint16_t port,
     active=NULL;
     free(x->roots);
     FsSerialPrintf("TLS service exit %d bytes %u\n",rc,(unsigned)x->used);
-    result=x->overflow ? -EMSGSIZE : rc==9 ? -EACCES : rc ? -EIO : (int)x->used;
+    result=x->overflow ? -EMSGSIZE : rc==9 ? -EACCES : (rc || x->pending) ? -EIO : (int)x->used;
 done:
     if (s->pcb) {
         tcp_arg(s->pcb,NULL);
@@ -253,10 +258,7 @@ static int client(const char *host,uint16_t port,const void *request,size_t leng
     FsDirEntry file;
     const char *path="C:/bin/OPENSSL.EXE";
     int rc=-ENOENT;
-    if (!FsFindPath((const CHAR8 *)path,&file)) {
-        path="C:/bin/MBEDTLS.EXE";
-        if (!FsFindPath((const CHAR8 *)path,&file)) goto done;
-    }
+    if (!FsFindPath((const CHAR8 *)path,&file)) goto done;
     rc=-EACCES;
     if (file.IsDirectory || file.uid || (file.permissions&0022) ||
         file.FileSize<64 || file.FileSize>(4u<<20)) goto done;

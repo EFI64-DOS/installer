@@ -12,4 +12,3 @@ typedef struct {
 } PackageFile;
 int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char *));
 void PackageCleanup(void);
-void PackageProvider(int openssl);

@@ -2,7 +2,7 @@
 #include "online.h"
 #include "download.h"
 extern void *HeapTryAlloc(size_t);
-#include <mbedtls/sha256.h>
+#include "offline_hash.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -66,7 +66,7 @@ static struct {
     uint8_t *pages[PAGES];
     unsigned headers, received, expected, offset;
     char head[HEADER];
-    mbedtls_sha256_context sha;
+    struct sha256 sha;
     void (*progress)(unsigned,unsigned);
 } iso;
 
@@ -78,7 +78,8 @@ static int receive(const uint8_t *p,size_t n) {
         if (strncmp(iso.head,"HTTP/1.1 200 ",13)) return 0;
         iso.headers=HEADER;
     }
-    if (n>iso.expected-iso.received || mbedtls_sha256_update(&iso.sha,p,n)) return 0;
+    if (n>iso.expected-iso.received) return 0;
+    sha256_update(&iso.sha,p,n);
     unsigned pos=iso.received, before=pos;
     iso.received+=n;
     while (n && pos<PAGES*PAGE_BYTES) {
@@ -143,11 +144,9 @@ Efs *DownloadRelease(const SetupRelease *r,void (*progress)(unsigned,unsigned)) 
     iso.expected=r->size;
     iso.progress=progress;
     uint8_t hash[32];
-    mbedtls_sha256_init(&iso.sha);
-    int ok=!mbedtls_sha256_starts(&iso.sha,0) &&
-        ReleaseGet(CDN,line,NULL,r->size+HEADER+1,receive,0) && iso.received==r->size &&
-        !mbedtls_sha256_finish(&iso.sha,hash);
-    mbedtls_sha256_free(&iso.sha);
+    sha256_init(&iso.sha);
+    int ok=ReleaseGet(CDN,line,NULL,r->size+HEADER+1,receive,0) && iso.received==r->size;
+    sha256_sum(&iso.sha,hash);
     if (!ok) goto fail;
     for (unsigned i=0;i<32;i++)
         if (hex[hash[i]>>4]!=r->digest[2*i] || hex[hash[i]&15]!=r->digest[2*i+1]) goto fail;
