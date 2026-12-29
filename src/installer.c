@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Built into the kernel. The userland API never exposes raw disk writes.
 #include "installer.h"
+#include "setup_version.h"
 #include <strings.h>
 #include "packages.h"
 #include "disk_controller.h"
@@ -18,6 +19,9 @@
 #include <curses.h>
 #define BLCFG_PARSER_ONLY
 #include "blcfg.h"
+
+#define VERSION_PATH "/etc/efi64dos-release"
+extern const char *SetupLegacyVersion(Efs *fs);
 
 int InstallerActive;
 extern OsFramebuffer ConsoleFramebuffer(void);
@@ -483,6 +487,7 @@ static int confirm(Target *t) {
 static void deploy(Target *t);
 
 static void addFeatures(void);
+static int maintenance(Target *t);
 
 static void runSetup(int uefi, int features) {
     if (FsSystemDisk() == -2) {
@@ -527,7 +532,7 @@ static void runSetup(int uefi, int features) {
             continue;
         }
         memcpy(t.before,t.parts,sizeof t.parts);
-        if (partition(&t))
+        if (!maintenance(&t) && partition(&t))
             deploy(&t);
     }
     bkgdset(' ');
@@ -629,9 +634,15 @@ static int validPath(const char *path) {
     }
 }
 
-// Parse a private snapshot. Legacy plain paths are mandatory. The kernel
-// must always be first. Preserve every download for later Setup runs.
-static int chooseFiles(Source *src, int features) {
+static int present(Efs *fs, const char *path) {
+    EfsInode inode;
+    return !efs_lstat(fs, path, &inode) && inode.mode == EFS_FILE;
+}
+
+// Legacy plain paths are mandatory. The kernel must always be first.
+// Use the trusted media catalog, never file names supplied by the target.
+static int chooseFiles(Source *src, int features, Efs *targetFs) {
+    int update = targetFs && !features;
     if (!FsFlushWrites() || !addFile(src, "/INSTALL.LST"))
         return 0;
     File *list = &src->files[0];
@@ -662,7 +673,9 @@ static int chooseFiles(Source *src, int features) {
                 return 0;
         if (mode == '@' && !PackageKnown(path)) return 0;
         int installed = 0;
-        if (mode == '@') {
+        if (targetFs && !bundle && mode != '@') {
+            installed = present(targetFs, path);
+        } else if (mode == '@') {
             char target[256] = "C:";
             FsDirEntry entry;
             const char *const *paths;
@@ -670,10 +683,13 @@ static int chooseFiles(Source *src, int features) {
             installed = n != 0;
             for (unsigned j = 0; j < n && installed; ++j) {
                 strcpy(target + 2, paths[j]);
-                installed = FsFindPath((const CHAR8 *)target, &entry) && !entry.IsDirectory;
+                installed = targetFs ? present(targetFs, paths[j]) :
+                            FsFindPath((const CHAR8 *)target, &entry) && !entry.IsDirectory;
             }
         }
-        items[count++] = (Item){path, mode == '!', mode == '!' || mode == '+' || installed,
+        int select = targetFs ? (mode == '!' || (installed && (!update || mode != '@'))) :
+                               (mode == '!' || mode == '+' || installed);
+        items[count++] = (Item){path, mode == '!', select,
                                 mode == '@', installed};
     }
     if (!count)
@@ -706,6 +722,9 @@ static int chooseFiles(Source *src, int features) {
             tls=i;
         }
     }
+    if (update && tls>=0)
+        items[tls].selected = present(targetFs, "/bin/OPENSSL.EXE") ||
+                              !present(targetFs, "/bin/MBEDTLS.EXE");
     if (!features && tls>=0 && !strcmp(items[tls].path,"/bin/MBEDTLS.EXE")) {
         items[tls].path="/bin/OPENSSL.EXE";
         items[tls].selected=0;
@@ -716,7 +735,9 @@ static int chooseFiles(Source *src, int features) {
         tls=-1;
         unsigned n = 0;
         for (unsigned i = 0; i < count; ++i)
-            if (items[i].remote) items[n++] = items[i];
+            if (items[i].remote || (targetFs && !items[i].required &&
+                strcmp(items[i].path, "/bin/OPENSSL.EXE") && strcmp(items[i].path, "/bin/MBEDTLS.EXE")))
+                items[n++] = items[i];
         count = n;
         if (!count) {
             notice("This installation has no downloads in INSTALL.LST.");
@@ -736,11 +757,23 @@ static int chooseFiles(Source *src, int features) {
             items[desktop].selected=items[server].selected=items[server].required || items[server].selected;
         }
     }
+    if (features) {
+        java = library = -1;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!strcmp(items[i].path, "/bin/JAVA.EXE")) java = i;
+            if (!strcmp(items[i].path, "/classpath.jar")) library = i;
+            if (!strcmp(items[i].path, "/bin/GUI.EXE")) server = i;
+            if (!strcmp(items[i].path, "/bin/EXPLORER.EXE")) desktop = i;
+        }
+        if (library < 0) java = -1;
+        if (desktop < 0) server = -1;
+    }
     unsigned cursor = 0;
-    for (;;) {
+    while (!update) {
         page(features ? 0 : 3, features ? "Add Features" : "Select Components", 19,
              "UP/DOWN or J/K = Move     SPACE = Toggle     ENTER = Continue     Q = Cancel");
-        dialogLine(2, PANEL, features ? "Select downloads to add to C:. Existing files are kept." :
+        dialogLine(2, PANEL, features && targetFs ? "Select missing components. Existing files are kept." :
+                   features ? "Select downloads to add to C:. Existing files are kept." :
                    "Choose the files Setup should install. Required files are marked *.");
         dialogLine(3, TITLE, "     Component                                      Source");
         unsigned first = cursor / 11 * 11;
@@ -762,10 +795,14 @@ static int chooseFiles(Source *src, int features) {
         if ((c == 'k' || c == KEY_UP) && cursor) cursor--;
         if (c == ' ' && !items[cursor].required && !(features && items[cursor].installed)) {
             items[cursor].selected = !items[cursor].selected;
-            if (server>=0 && ((int)cursor==server || (int)cursor==desktop))
-                items[server].selected=items[desktop].selected=items[cursor].selected;
-            if (!features && java >= 0 && ((int)cursor == java || (int)cursor == library))
-                items[java].selected = items[library].selected = items[cursor].selected;
+            if (server>=0 && ((int)cursor==server || (int)cursor==desktop)) {
+                int other = (int)cursor == server ? desktop : server;
+                if (!features || !items[other].installed) items[other].selected = items[cursor].selected;
+            }
+            if (java >= 0 && ((int)cursor == java || (int)cursor == library)) {
+                int other = (int)cursor == java ? library : java;
+                if (!features || !items[other].installed) items[other].selected = items[cursor].selected;
+            }
         }
     }
     if (!features) {
@@ -811,12 +848,19 @@ static int chooseFiles(Source *src, int features) {
         used += n;
     }
     if (features) return src->count > 1 ? 1 : -1;
+    if (src->count < 2 || strcmp(src->files[1].path, "/KERNEL.EXE")) return 0;
     UINT8 *snapshot = malloc(used + 1);
     if (!snapshot) return 0;
     memcpy(snapshot, selected, used + 1);
     free(list->bytes);
     list->bytes = snapshot;
     list->size = used;
+    if (src->count >= sizeof src->files / sizeof *src->files) return 0;
+    File *version = &src->files[src->count++];
+    strcpy(version->path, VERSION_PATH);
+    version->size = sizeof(SETUP_VERSION);
+    version->bytes = malloc(version->size);
+    memcpy(version->bytes, SETUP_VERSION "\n", version->size);
     return 1;
 }
 
@@ -855,7 +899,7 @@ static int addFeature(const File *file) {
 static void addFeatures(void) {
     Source src = {0};
     page(0, "Add Features", 10, "Checking INSTALL.LST...");
-    int ready = chooseFiles(&src, 1);
+    int ready = chooseFiles(&src, 1, NULL);
     PackageCleanup();
     if (ready == -2) {
         FsSerialPrintf("Installer: Network build failed\n");
@@ -939,6 +983,8 @@ static int installedMenu(UINT8 *esp) {
     return 0;
 }
 
+static int sameDisk(Target *t);
+
 static int prepare(Target *t, Source *src) {
     if (src->count < 2 || src->files[1].size < 112 || memcmp(src->files[1].bytes, "MZ", 2))
         return 0;
@@ -996,7 +1042,11 @@ static int prepare(Target *t, Source *src) {
     memcpy(vbr + 28, &hidden, 4);
     memcpy(vbr + 454, &blocks, 4);
 
-    // Reject a changed target immediately before the first write.
+    return sameDisk(t);
+}
+
+// Reject a changed target immediately before the first write.
+static int sameDisk(Target *t) {
     static Target current;
     current.disk = t->disk;
     current.capacity = t->capacity;
@@ -1032,13 +1082,29 @@ static int targetWrite(void *ctx, uint64_t b, const void *data) {
     return b >= p.count / 8 || !writeVerified(t, p.start + b * 8, 8, data);
 }
 
-static int populate(Efs *fs, Source *src) {
+static int systemLayout(Efs *fs) {
     static const char *const dirs[] = {"/tmp","/usr","/usr/bin","/usr/include","/usr/lib","/usr/lib64","/usr/local","/usr/local/include",
         "/usr/local/lib","/usr/local/lib64","/bin"};
-    for (unsigned i=0; i<sizeof dirs/sizeof *dirs; ++i)
-        if (efs_create(fs,dirs[i],EFS_DIR)) return 0;
-    if (efs_symlink(fs,"usr/lib","/lib") || efs_symlink(fs,"usr/lib64","/lib64") ||
-        efs_symlink(fs,"usr/include","/include")) return 0;
+    static const char *const links[] = {"/lib", "/lib64", "/include"};
+    static const char *const targets[] = {"usr/lib", "usr/lib64", "usr/include"};
+    EfsInode inode;
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
+        int rc = efs_lstat(fs, dirs[i], &inode);
+        if (rc == EFS_NOTFOUND) {
+            if (efs_create(fs, dirs[i], EFS_DIR)) return 0;
+        } else if (rc || inode.mode != EFS_DIR) return 0;
+    }
+    for (unsigned i = 0; i < sizeof links / sizeof *links; ++i) {
+        int rc = efs_lstat(fs, links[i], &inode);
+        if (rc == EFS_NOTFOUND) {
+            if (efs_symlink(fs, targets[i], links[i])) return 0;
+        } else if (rc) return 0;
+    }
+    return 1;
+}
+
+static int populate(Efs *fs, Source *src) {
+    if (!systemLayout(fs)) return 0;
     for (unsigned i = 0; i < src->count; ++i) {
         File *file = &src->files[i];
         dialogLine(5, TITLE, "Copying %.60s", file->path);
@@ -1167,12 +1233,14 @@ static int install(Target *t, Source *src) {
            writeVerified(t, 0, 1, &t->plan) && DiskFlush(t->disk);
 }
 
+static void finish(Target *t, int ok);
+
 static void deploy(Target *t) {
     page(3, "Checking Setup Media", 10, "Please wait while Setup checks the installation files.");
     dialogLine(2, PANEL, "Disk %u    %.40s    %.20s", t->disk, t->model, t->serial);
     progress("Checking installation files and available space...");
     Source src = {0};
-    int ready = chooseFiles(&src, 0);
+    int ready = chooseFiles(&src, 0, NULL);
     PackageCleanup();
     if (ready > 0) FsSerialPrintf("Installer: Preparation complete\n");
     if (ready == -2) FsSerialPrintf("Installer: Network build failed\n");
@@ -1195,6 +1263,10 @@ static void deploy(Target *t) {
         return;
     }
     int ok = install(t, &src);
+    finish(t, ok);
+}
+
+static void finish(Target *t, int ok) {
     page(5, ok ? "Setup Complete" : "Setup Failed", 12, "R = Restart computer");
     progress(ok ? "Installation complete. All writes verified."
                 : "Installation failed. The target may be incomplete.");
@@ -1207,4 +1279,225 @@ static void deploy(Target *t) {
     __asm__ volatile("cli; outb %0, $0x64" : : "a"((UINT8)0xfe));
     for (;;)
         __asm__ volatile("hlt");
+}
+
+// Maintenance uses the selected partition directly. C: is still the boot
+// medium and supplies all trusted file names, executable bytes and recipes.
+static Efs *openTarget(Target *t, int writable) {
+    Part p = t->parts[t->efs];
+    EfsDevice dev = {t, p.count / 8, targetRead, writable ? targetWrite : NULL, NULL};
+    Efs *fs = NULL;
+    if (efs_mount(&fs, &dev)) return NULL;
+    efs_dos_lookup(fs);
+    return fs;
+}
+
+static int identify(Efs *fs, char *version) {
+    EfsInode inode;
+    char buf[48];
+    size_t n;
+    if (!present(fs, "/KERNEL.EXE") || !present(fs, "/INSTALL.LST") ||
+        !present(fs, "/bin/sh.exe") ||
+        efs_read(fs, "/KERNEL.EXE", 0, buf, 2, &n) || n != 2 || memcmp(buf, "MZ", 2) ||
+        efs_read(fs, "/INSTALL.LST", 0, buf, 12, &n) || n != 12 ||
+        memcmp(buf, "/KERNEL.EXE", 11) || (buf[11] != '\r' && buf[11] != '\n')) return 0;
+    if (!version) return 1;
+    int rc = efs_lstat(fs, VERSION_PATH, &inode);
+    if (rc == EFS_NOTFOUND) {
+        strcpy(version, SetupLegacyVersion(fs));
+        return 1;
+    }
+    if (rc || inode.mode != EFS_FILE || !inode.size_bytes || inode.size_bytes >= sizeof buf ||
+        efs_read(fs, VERSION_PATH, 0, buf, sizeof buf, &n) || n != inode.size_bytes) return 0;
+    if (buf[n-1] == '\n') --n;
+    if (!n) return 0;
+    for (size_t i = 0; i < n; ++i)
+        if (buf[i] < 33 || buf[i] > 126) return 0;
+    memcpy(version, buf, n);
+    version[n] = 0;
+    return 1;
+}
+
+// Refuse to traverse a link into an unrelated directory on the target.
+static int ensureParents(Efs *fs, char *path) {
+    for (char *p = path + 1; *p; ++p) {
+        if (*p != '/') continue;
+        *p = 0;
+        EfsInode inode;
+        int rc = efs_lstat(fs, path, &inode);
+        int ok = rc == EFS_NOTFOUND ? !efs_create(fs, path, EFS_DIR) :
+                 !rc && inode.mode == EFS_DIR && !inode.uid && !(inode.flags & EFS_IMMUTABLE);
+        *p = '/';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int matches(Efs *fs, File *file, EfsInode *inode) {
+    static unsigned char data[EFS_BLOCK_SIZE];
+    if (inode->size_bytes != file->size) return 0;
+    for (unsigned off = 0; off < file->size;) {
+        size_t n, len = file->size - off;
+        if (len > sizeof data) len = sizeof data;
+        if (efs_read(fs, file->path, off, data, len, &n) || n != len) return -1;
+        if (memcmp(data, file->bytes + off, len)) return 0;
+        off += len;
+    }
+    return 1;
+}
+
+static int applyFiles(Target *t, Efs *fs, Source *src, int adding) {
+    // Reserve replacements before publishing any of them. Temporary names
+    // must be unused. Never clean up a file left by a different operation.
+    char staged[sizeof src->files / sizeof *src->files][24] = {{0}};
+    int ok = 0;
+    if (!adding && !systemLayout(fs)) return 0;
+    for (unsigned i = adding ? 1 : 0; i < src->count; ++i) {
+        File *f = &src->files[i];
+        EfsInode old;
+        dialogLine(5, TITLE, "Checking %.59s", f->path);
+        refresh();
+        if (i && !validPath(f->path)) goto done;
+        if (!ensureParents(fs, f->path)) goto done;
+        int rc = efs_lstat(fs, f->path, &old);
+        if (!rc) {
+            if (old.mode != EFS_FILE) goto done;
+            if (!adding && (!strncmp(f->path, "/etc/runit/", 11) ||
+                !strncmp(f->path, "/etc/service/", 13) || !strcmp(f->path, "/DEMO.C"))) continue;
+            if (old.uid || (old.flags & EFS_IMMUTABLE)) goto done;
+            int equal = matches(fs, f, &old);
+            if (equal < 0) goto done;
+            if (equal) continue;
+            if (adding) goto done;
+        } else if (rc != EFS_NOTFOUND) goto done;
+        char temp[24];
+        snprintf(temp, sizeof temp, "/SETUP-%u.NEW", i);
+        if (efs_create(fs, temp, EFS_FILE)) goto done;
+        strcpy(staged[i], temp);
+        if (efs_write(fs, temp, 0, f->bytes, f->size)) goto done;
+        if (!rc && (old.flags & EFS_PERMISSIONS) &&
+            efs_setattr(fs, temp, old.uid, old.gid, old.permissions)) goto done;
+    }
+    if (!DiskFlush(t->disk)) goto done;
+    // The manifest, kernel and version label are the final three changes.
+    for (unsigned step = 0; step < src->count; ++step) {
+        unsigned i = step;
+        if (!adding && step < src->count - 1)
+            i = step < src->count - 3 ? step + 2 : step - (src->count - 3);
+        if (!staged[i][0]) continue;
+        if (efs_rename(fs, staged[i], src->files[i].path)) goto done;
+        staged[i][0] = 0;
+        FsSerialPrintf("Installer: %s %s\n", adding ? "Added" : "Updated", src->files[i].path);
+    }
+    ok = 1;
+done:
+    for (unsigned i = 0; i < src->count; ++i)
+        if (staged[i][0]) efs_remove(fs, staged[i]);
+    return DiskFlush(t->disk) && ok;
+}
+
+static void maintainFiles(Target *t, Efs *fs, const char *version, int adding) {
+    Source src = {0};
+    page(0, adding ? "Add Components" : "Update EFI64-DOS", 12, "Checking installation media...");
+    int ready = chooseFiles(&src, adding, fs);
+    PackageCleanup();
+    if (ready <= 0) {
+        if (!ready || ready == -2) notice("Cannot prepare components. No files were written.");
+        goto done;
+    }
+    page(0, adding ? "Confirm Additional Components" : "Confirm Update", 14, "Q = Cancel");
+    dialogLine(2, TITLE, "Disk %u   EFS slot %d   %.40s", t->disk, t->efs+1, t->model);
+    dialogLine(4, PANEL, "Installed   %.47s", version);
+    dialogLine(5, PANEL, "Media       %s", SETUP_VERSION);
+    dialogLine(7, PANEL, "%s", adding ? "Only missing files will be added." :
+               "Replace system files and keep accounts, home and service settings.");
+    dialogLine(8, PANEL, "Partitions and boot files on the ESP will be preserved.");
+    dialogLine(10, WARNING, "Back up important files first. Do not interrupt disk writes.");
+    char expected[24], typed[24], label[60];
+    snprintf(expected, sizeof expected, "%s %u", adding ? "add" : "update", t->disk);
+    snprintf(label, sizeof label, "Type '%s' and press ENTER > ", expected);
+    if (!prompt(label, typed, 23) || strcmp(expected, typed)) goto done;
+    page(0, "Maintaining EFI64-DOS", 11, "Please wait while Setup checks the target.");
+    if (!sameDisk(t) || pairedEsp(t, t->efs) != t->esp) {
+        notice("Target disk changed. No files were written.");
+        goto done;
+    }
+    Efs *target = openTarget(t, 1);
+    char current[48];
+    if (!target || !identify(target, current) || strcmp(current, version)) {
+        if (target) efs_unmount(target);
+        notice("Installation changed. No files were written.");
+        goto done;
+    }
+    int ok = applyFiles(t, target, &src, adding);
+    efs_unmount(target);
+    if (ok) {
+        target = openTarget(t, 0);
+        ok = target && identify(target, current) &&
+             !strcmp(current, adding ? version : SETUP_VERSION);
+        if (target) efs_unmount(target);
+    }
+    FsSerialPrintf("Installer: %s %s\n", adding ? "Components" : "Update", ok ? "complete" : "failed");
+    finish(t, ok);
+done:
+    for (unsigned i = 0; i < src.count; ++i) free(src.files[i].bytes);
+}
+
+// Only offer maintenance for a validated, adjacent EFI64-DOS ESP/EFS pair.
+// A disk with multiple installations can be browsed without editing its GPT.
+static int maintenance(Target *t) {
+    int slots[GPT_COUNT], count = 0;
+    if (!FsFlushWrites()) {
+        notice("Cannot flush disk writes. Setup cannot inspect this disk.");
+        return 1;
+    }
+    page(0, "Checking for EFI64-DOS", 9, "Reading disk without making changes...");
+    refresh();
+    for (int i = 0; i < t->slots; ++i) {
+        if (pairedEsp(t, i) < 0) continue;
+        t->efs = i;
+        Efs *fs = openTarget(t, 0);
+        if (fs && identify(fs, NULL)) slots[count++] = i;
+        if (fs) efs_unmount(fs);
+    }
+    if (!count) return 0;
+    int index = 0;
+    for (;;) {
+        t->efs = slots[index];
+        t->esp = pairedEsp(t, t->efs);
+        if (t->esp < 0) return 1;
+        Efs *fs = openTarget(t, 0);
+        char version[48];
+        if (!fs || !identify(fs, version)) {
+            if (fs) efs_unmount(fs);
+            notice("Cannot verify the installation or its version marker.");
+            return 1;
+        }
+        FsSerialPrintf("Installer: Detected EFI64-DOS %s on disk %u slot %d\n", version, t->disk, t->efs+1);
+        page(0, "Existing EFI64-DOS Installation", 18,
+             "U = Update    A = Add    R = Reinstall    P = Partitions    Q = Back");
+        dialogLine(2, TITLE, "Disk %u    EFS slot %d    %.38s", t->disk, t->efs+1, t->model);
+        dialogLine(4, PANEL, "Installed   %s", version);
+        dialogLine(5, PANEL, "Media       %s", SETUP_VERSION);
+        dialogLine(7, FIELD, " U   Update system files using this media");
+        dialogLine(8, PANEL, "     Keep user data, service settings and downloaded tools.");
+        dialogLine(10, FIELD, " A   Install additional components from media or GitHub");
+        dialogLine(12, FIELD, " R   Full reinstall");
+        dialogLine(13, WARNING, "     Erases EFS slot %d and ESP slot %d, including all user files.",
+                   t->efs+1, t->esp+1);
+        if (count > 1) dialogLine(15, TITLE, "N = Next installation (%d of %d)", index+1, count);
+        int c = key();
+        if (c == 'u' || c == 'a') maintainFiles(t, fs, version, c == 'a');
+        efs_unmount(fs);
+        if (c == 'p') return 0;
+        if (c == 'q') return 1;
+        if (c == 'n') index = (index + 1) % count;
+        if (c == 'r') {
+            if (!t->gpt)
+                for (int j = 0; j < t->slots; ++j)
+                    t->parts[j].active = j == t->esp ? 0x80 : 0;
+            deploy(t);
+            return 1;
+        }
+    }
 }

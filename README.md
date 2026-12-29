@@ -18,6 +18,44 @@ The progress bar tracks each operation separately, including files copied
 and MiB verified. Wait for **Setup Complete** before removing the installation
 medium and pressing **R** to restart.
 
+## Existing installations
+
+Boot **Install EFI64-DOS** from the new medium and select the disk. Setup
+looks for the EFI64-DOS boot signature, a matching ESP/EFS pair, a readable
+installation manifest, kernel and shell. It shows the installed and media
+builds before opening the partition editor. **N** cycles through detected
+installations on the same GPT disk. Check the disk number and EFS slot.
+
+| Key | Operation | Effect |
+| --- | --- | --- |
+| **U** | Update | Refresh the kernel, required system files, installed media components and download catalog from this medium. Type `update 0` for disk 0. |
+| **A** | Add components | Select missing media files or GitHub downloads with **Space**. Type `add 0` for disk 0. Existing files are kept. |
+| **R** | Full reinstall | Select components again. Confirm with `install 0` for disk 0. This formats both partitions of the selected pair and erases all user data there. |
+| **P** | Partitions | Open the partition planner. |
+| **Q** | Back | Leave the selection without writing. |
+
+Update leaves the ESP, partition tables, home directories, account databases,
+existing runit and service scripts, DEMO.C and separately downloaded programs
+in place. It keeps the installed TLS provider and creates missing system
+directories and library links. It can also reapply the same build. The media
+determines the target version, so check it before confirming. Setup does
+not query GitHub for newer OS releases.
+
+Back up first. Setup needs enough free EFS blocks and inodes to stage changed
+files alongside the old copies. It verifies writes and publishes replacements
+by rename, finishing with the manifest, kernel and version marker. A power
+failure during replacement can leave a partially updated installation.
+Restart from the installation medium if recovery is necessary.
+
+New installations and updates record the media build in
+`/etc/efi64dos-release`. Release builds use the system revision in SOURCES.txt.
+Development builds show the local system revision with a dev prefix.
+Setup recognizes selected older releases by exact kernel SHA-256 and labels
+other installations without a marker as unversioned. The version is for
+display only. Running `setup` from the installed shell continues to provide
+Add Features for online downloads. Boot the medium for offline components,
+updates and full reinstalls.
+
 ## System directories
 
 Every fresh installation creates `/usr/bin`, the `include`, `lib` and `lib64` directories under both `/usr` and `/usr/local`, `/bin` and an empty `/tmp` mount point on EFS. The kernel mounts a fresh RAM-only filesystem at `/tmp` on each boot. The image builder always includes the kernel, the required Userland and runit groups and `/usr/bin/SETUP.EXE`. Setup installs Bash as sh.exe and bash.exe, the commands from gnu/coreutils/commands.txt and system/utils/tools/commands.txt in `/bin`. TinyCC and optional application downloads also go in `/bin`. Omit these system entries from custom profiles. Existing installations need the matching kernel, shell, runit executables and /etc scripts before booting this version.
