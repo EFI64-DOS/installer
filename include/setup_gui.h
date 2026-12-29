@@ -8,3 +8,7 @@ void GuiSetupRow(int row,int color,const char *text);
 void GuiSetupFooter(const char *keys);
 void GuiSetupProgress(unsigned done,unsigned total);
 int GuiSetupKey(void);
+enum { GUI_DRAG = GUI_ROW + 32, GUI_SCROLL = GUI_ROW + 64 };
+int GuiSetupMode(void);
+void GuiSetupScroll(unsigned first,unsigned count);
+int GuiSetupConfirm(int final,const char *target,const char *effect);

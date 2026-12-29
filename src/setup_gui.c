@@ -129,7 +129,7 @@ void GuiSetupRow(int row,int color,const char *text) {
     fill(x,y,576,pitch,bg);
     label(x,y+(pitch-16)/2,text,fg);
     if (color==FIELD || color==FOCUS) {
-        if ((step==1 || step==2 || step==3) && row>=4 && row<=14)
+        if (step<=3 && row>=4 && row<=14)
             hit(x,y,576,pitch,GUI_ROW+row);
         if (!step && text[0]==' ' && text[1] && strchr("UAR",text[1]))
             hit(x,y,576,pitch,text[1]+32);
@@ -152,6 +152,91 @@ static void cursor(int show) {
             saved[y][x]=*p;
             *p=(!x || x==y || y==10) ? 0 : LIGHT;
         } else *p=saved[y][x];
+    }
+}
+
+
+// The two setup types differ only in how the component list is selected.
+int GuiSetupMode(void) {
+    GuiSetupPage(0,"Setup Type",19,"E = Express     C = Custom     Q = Exit Setup");
+    int x=left+20,y=top+45;
+    fill(x,y,576,68,LIGHT);
+    fill(x,y,6,68,BLUE);
+    label(x+20,y+12,"Welcome to EFI64-DOS Setup",BLUE);
+    label(x+20,y+37,"Choose how you want to install EFI64-DOS.",0);
+    for (int i=0;i<2;i++) {
+        int sy=y+85+i*78;
+        box(x,sy,576,67);
+        label(x+16,sy+12,i ? "Custom Setup  (C)" : "Express Setup  (E)",BLUE);
+        label(x+16,sy+36,i ? "Choose individual components and optional downloads."
+                              : "Install the default components from this medium.",0);
+        label(x+548,sy+25,">",BLUE);
+        hit(x,sy,576,67,i ? 'c' : 'e');
+    }
+    label(x,y+254,"Both options let you choose a disk and review partitions.",DARK);
+    for (;;) {
+        int c=GuiSetupKey();
+        if (c=='q' || c=='Q') return 0;
+        if (c=='e' || c=='E') return 'e';
+        if (c=='c' || c=='C') return 'c';
+    }
+}
+
+static int trackTop,travel,thumbTop,dragOffset,dragging,scrollLimit;
+
+void GuiSetupScroll(unsigned first,unsigned total) {
+    if (total<=11) return;
+    int x=left+576,y=top+28+3*pitch,h=11*pitch;
+    int track=h-40,thumb=track*11/total;
+    scrollLimit=total-11;
+    trackTop=y+20;
+    travel=track-thumb;
+    thumbTop=trackTop+first*travel/scrollLimit;
+    fill(x,y,20,h,0xe0e0e0);
+    box(x,y,20,20);
+    label(x+6,y+3,"^",0);
+    box(x,y+h-20,20,20);
+    label(x+6,y+h-19,"v",0);
+    box(x,thumbTop,20,thumb);
+    hit(x,y,20,20,GUI_SCROLL+(first ? first-1 : 0));
+    hit(x,y+h-20,20,20,GUI_SCROLL+first+1);
+    hit(x,trackTop,20,thumbTop-trackTop,GUI_SCROLL+(first>11 ? first-11 : 0));
+    hit(x,thumbTop+thumb,20,trackTop+travel-thumbTop,GUI_SCROLL+first+11);
+    hit(x,thumbTop,20,thumb,GUI_DRAG);
+}
+
+int GuiSetupConfirm(int final,const char *target,const char *effect) {
+    int x=left+36,y=top+100;
+    GuiSetupFooter("");
+    int yes=0;
+    // Only the modal buttons accept clicks. Offset the second Yes button
+    // so double-clicking the first one cannot accept both warnings.
+    int bx=x+(final ? 226 : 330);
+    for (;;) {
+        count=0;
+        box(x,y,544,188);
+        fill(x+4,y+4,536,23,BLUE);
+        label(x+12,y+8,final ? "Final warning  (2 of 2)" : "Confirm disk changes  (1 of 2)",LIGHT);
+        label(x+16,y+40,target,BLUE);
+        label(x+16,y+65,effect,0x800000);
+        label(x+16,y+87,final ? "No warranty. Setup may erase data or break your system."
+                              : "Back up your files before continuing.",0);
+        label(x+16,y+111,final ? "Accept this risk and write to disk now?"
+                               : "Is this the correct target?",0);
+        label(x+16,y+151,"Y + Enter or N",DARK);
+        for (int i=0;i<2;i++) {
+            int b=i ? x+436 : bx;
+            if (i==(yes ? 0 : 1)) fill(b-2,y+143,88,32,0);
+            box(b,y+145,84,28);
+            label(b+30,y+151,i ? "No" : "Yes",0);
+            hit(b,y+145,84,28,GUI_ROW+i);
+        }
+        int c=GuiSetupKey();
+        if (c==GUI_ROW) return 1;
+        if (c==GUI_ROW+1 || c=='q' || c=='Q' || c=='n' || c=='N') return 0;
+        if (c=='\n') return yes;
+        if (c=='y' || c=='Y') yes=1;
+        if (c=='\t') yes=!yes;
     }
 }
 
@@ -180,16 +265,28 @@ int GuiSetupKey(void) {
             if (my>(int)fb.height-16) my=fb.height-16;
             cursor(1);
         }
-        if ((state&1) && !(buttons&1))
+        if (!(state&1)) dragging=0;
+        if (dragging) {
+            int pos=my-dragOffset-trackTop;
+            if (pos<0) pos=0;
+            if (pos>travel) pos=travel;
+            int first=(pos*scrollLimit+travel/2)/travel;
+            if (trackTop+first*travel/scrollLimit!=thumbTop)
+                result=GUI_SCROLL+first;
+        } else if ((state&1) && !(buttons&1))
             for (int i=count-1;i>=0;i--)
                 if (mx>=hits[i].x && mx<hits[i].x+hits[i].w &&
                     my>=hits[i].y && my<hits[i].y+hits[i].h) {
-                    result=hits[i].key;
+                    if (hits[i].key==GUI_DRAG) {
+                        dragging=1;
+                        dragOffset=my-thumbTop;
+                    } else result=hits[i].key;
                     break;
                 }
         buttons=state;
         __asm__ volatile("pause");
     }
+    if (result<GUI_SCROLL) dragging=0;
     cursor(0);
     return result;
 }

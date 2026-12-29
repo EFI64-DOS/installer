@@ -6,22 +6,34 @@ This component builds into the kernel so the installer can access the disk drive
 
 Choose **Graphical Setup (experimental)** on the installation medium. It draws
 directly to a 640x480 or larger linear framebuffer and falls back to text
-when one is unavailable. Click a disk or slot to select it, then click a
-button to continue. Click optional components to toggle them. Keyboard
-shortcuts and typed confirmations are the same in both interfaces.
-The two interfaces share disk validation, partition planning and file copying.
+when one is unavailable. Choose a setup type by clicking it or using its key.
+
+- **Express (E)** installs the required and default components from the media
+  manifest and skips file selection.
+- **Custom (C)** opens the component list after partition planning. Click a
+  row to toggle an optional component. Drag the scrollbar thumb, click its
+  arrows or click the track to move by a page. Required files are marked **\***.
+
+Both paths ask you to select a disk and review the partition plan. Choose
+**Q** at disk selection to return to the setup types. On an existing system,
+**Add components** always opens the list and **Update** retains installed
+components. The setup type applies to a full reinstall.
 
 ## Using Setup
 
-Setup uses a blue text screen with a centered dialog and a keyboard guide along
+Text Setup uses a blue screen with a centered dialog and a keyboard guide along
 the bottom. It needs at least 80 columns and 25 rows. The five steps are
 **Disk**, **Partitions**, **Files**, **Review** and **Install**.
 
 Use the arrow keys or **J/K** to move. Choose a disk with **Enter**, plan the
 partitions, then select optional files with **Space**. The partition screen
 shows the largest aligned free region. At review, check the disk number,
-partitions to format and any entries marked for removal. Type the displayed
-confirmation and press **Enter** to proceed, or press **Q** to cancel.
+partitions to format and any entries marked for removal. Press **Enter** to
+review two warnings. First verify the target disk and operation. Then
+acknowledge the risk of data loss or system damage and the lack of warranty.
+Both dialogs default to **No**. Click **Yes** or press **Y** then **Enter**
+in each dialog to proceed. Click **No** or press **N** or **Q** at either
+warning to cancel without writing the plan.
 
 The progress bar tracks each operation separately, including files copied
 and MiB verified. Wait for **Setup Complete** before removing the installation
@@ -37,11 +49,16 @@ installations on the same GPT disk. Check the disk number and EFS slot.
 
 | Key | Operation | Effect |
 | --- | --- | --- |
-| **U** | Update | Refresh the kernel, required system files, installed media components and download catalog from this medium. Type `update 0` for disk 0. |
-| **A** | Add components | Select missing media files or GitHub downloads with **Space**. Type `add 0` for disk 0. Existing files are kept. |
-| **R** | Full reinstall | Select components again. Confirm with `install 0` for disk 0. This formats both partitions of the selected pair and erases all user data there. |
+| **U** | Update | Refresh the kernel, required system files, installed media components and download catalog from this medium. |
+| **A** | Add components | Select missing media files or GitHub downloads with **Space**. Existing files are kept. |
+| **R** | Full reinstall | This formats both partitions of the selected pair and erases all user data there. |
 | **P** | Partitions | Open the partition planner. |
 | **Q** | Back | Leave the selection without writing. |
+
+On legacy BusyBox installations, Update replaces the shell with Bash.
+It removes root-owned, mutable copies of `busybox.exe` and `hush.exe` from
+`/bin` only if they match the previous shell and the installed manifest
+identifies the BusyBox bundle.
 
 Update leaves the ESP, partition tables, home directories, account databases,
 existing runit and service scripts, DEMO.C and separately downloaded programs

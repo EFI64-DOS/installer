@@ -62,7 +62,7 @@ typedef struct {
 // Text-mode setup uses only the ANSI backend's fixed VGA palette. Keep all
 // dialog coordinates relative so the same layout fits 80x25 and larger modes.
 #include "setup_gui.h"
-static int graphical;
+static int graphical, express;
 enum { BOX = 76, INNER = BOX - 4 };
 static int left, top, inputRow;
 
@@ -160,7 +160,9 @@ static int selectDisk(Target *t) {
         unsigned first = selected / 9 * 9;
         unsigned rows = count - first > 9 ? 9 : count - first;
         if (rows < 4) rows = 4;
-        page(1, "Welcome to EFI64-DOS Setup", 10 + rows,
+        page(1, graphical ? (express ? "Express Setup - Target Disk" : "Custom Setup - Target Disk")
+                          : "Welcome to EFI64-DOS Setup", 10 + rows,
+             graphical ? "UP/DOWN or J/K = Move     ENTER = Select disk     Q = Back" :
              "UP/DOWN or J/K = Move     ENTER = Select disk     Q = Exit Setup");
         dialogLine(2, PANEL, "Setup will install EFI64-DOS on a hard disk in your computer.");
         dialogLine(3, PANEL, "Choose a disk below. You can review its partitions on the next screen.");
@@ -465,6 +467,43 @@ static int partition(Target *t) {
     }
 }
 
+// Keep the complete plan visible until the user explicitly opens the dialogs.
+static int confirmWrites(Target *t,const char *effect) {
+    footer("ENTER = Review warnings     Q = Cancel");
+    int c=key();
+    if (c!='\n' && c!='\r' && c!=KEY_ENTER) return 0;
+    char target[65];
+    snprintf(target,sizeof target,"Disk %u   EFS #%d   %.26s   %.14s",
+             t->disk,t->efs+1,t->model,t->serial);
+    for (int final=0;final<2;final++) {
+        if (graphical) {
+            if (!GuiSetupConfirm(final,target,effect)) return 0;
+            continue;
+        }
+        page(4,final ? "Final Warning (2 of 2)" : "Confirm Disk Changes (1 of 2)",
+             13,"Y = Select Yes     ENTER = Accept selection     N or Q = Cancel");
+        dialogLine(2,TITLE,"%s",target);
+        dialogLine(4,WARNING,"%s",effect);
+        dialogLine(6,PANEL,"%s",final ? "No warranty. Setup may erase data or break your system."
+                                      : "Back up your files before continuing.");
+        dialogLine(8,TITLE,"%s",final ? "Accept this risk and write to disk now?"
+                                      : "Is this the correct target?");
+        int yes=0;
+        for (;;) {
+            dialogLine(10,FIELD,"%s",yes ? "   [ Yes ]      No" : "     Yes      [ No ]");
+            c=key();
+            if (c=='n' || c=='q' || c==27) return 0;
+            if (c=='y') yes=1;
+            if (c=='\t') yes=!yes;
+            if (c=='\n' || c=='\r' || c==KEY_ENTER) {
+                if (!yes) return 0;
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
 static int confirm(Target *t) {
     int next = 0;
     do {
@@ -488,10 +527,10 @@ static int confirm(Target *t) {
             if (c != '\n' && c != KEY_ENTER) return 0;
         }
     } while (next < t->slots);
-    char label[80], expected[24], typed[24];
-    snprintf(expected, sizeof expected, "install %u", t->disk);
-    snprintf(label, sizeof label, "Type '%s' and press ENTER to write to disk > ", expected);
-    return prompt(label, typed, 23) && !strcmp(expected, typed);
+    char effect[65];
+    snprintf(effect,sizeof effect,"Rewrite %s and erase all data on ESP #%d and EFS #%d.",
+             t->gpt ? "GPT" : "MBR",t->esp+1,t->efs+1);
+    return confirmWrites(t,effect);
 }
 
 static void deploy(Target *t);
@@ -538,7 +577,14 @@ static void runSetup(int uefi, int features) {
     if (graphical) graphical = GuiSetupBegin();
     if (!features) FsSerialPrintf("Installer: %s Setup\n", graphical ? "Graphical" : "Text");
     if (features) installedSetup();
-    while (!features && selectDisk(&t)) {
+    while (!features) {
+        int mode=graphical ? GuiSetupMode() : 'c';
+        if (!mode) break;
+        express=mode=='e';
+        if (!selectDisk(&t)) {
+            if (graphical) continue;
+            break;
+        }
         if (!loadTable(&t, uefi)) {
             notice("Unreadable, too small, unsupported or inconsistent table.");
             continue;
@@ -800,15 +846,16 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         if (library < 0) java = -1;
         if (desktop < 0) server = -1;
     }
-    unsigned cursor = 0;
-    while (!update) {
+    unsigned cursor = 0, first = 0;
+    while (!update && (features || !graphical || !express)) {
         page(features ? 0 : 3, features ? "Add Features" : "Select Components", 19,
-             "UP/DOWN or J/K = Move     SPACE = Toggle     ENTER = Continue     Q = Cancel");
+             "UP/DOWN = Move    SPACE = Toggle    ENTER = Continue    Q = Cancel");
         dialogLine(2, PANEL, features && targetFs ? "Select missing components. Existing files are kept." :
                    features ? "Select downloads to add to C:. Existing files are kept." :
                    "Choose the files Setup should install. Required files are marked *.");
         dialogLine(3, TITLE, "     Component                                      Source");
-        unsigned first = cursor / 11 * 11;
+        if (cursor<first) first=cursor;
+        if (cursor>=first+11) first=cursor-10;
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
@@ -817,10 +864,18 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
                  items[i].installed ? "On disk" : PackageBinaryFile(items[i].path) ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
+        if (graphical) GuiSetupScroll(first,count);
         dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
         if (items[cursor].remote)
             dialogLine(17, PANEL, "Online builds need DHCP, DNS, NTP and RDRAND (QEMU -cpu max).");
         int c = key();
+        if (graphical && count>11 && c>=GUI_SCROLL) {
+            unsigned start=c-GUI_SCROLL;
+            if (start>count-11) start=count-11;
+            cursor=start+(cursor-first);
+            first=start;
+            continue;
+        }
         if (c>=GUI_ROW+4 && c<GUI_ROW+15 && first+c-GUI_ROW-4<count) {
             cursor=first+c-GUI_ROW-4;
             c=' ';
@@ -1388,11 +1443,42 @@ static int matches(Efs *fs, File *file, EfsInode *inode) {
     return 1;
 }
 
+// Early Setup versions installed each applet as a copy of /bin/sh.exe.
+// Retain the original bytes until all replacements have been published.
+static void saveLegacyShell(Efs *fs, File *shell) {
+    static const char prefix[]="/KERNEL.EXE\n! BusyBox\n";
+    char buf[sizeof prefix-1];
+    EfsInode node;
+    size_t n;
+    if (efs_read(fs,"/INSTALL.LST",0,buf,sizeof buf,&n) || n!=sizeof buf ||
+        memcmp(buf,prefix,n) || efs_lstat(fs,"/bin/sh.exe",&node) ||
+        node.mode!=EFS_FILE || node.uid || node.size_bytes<64 || node.size_bytes>1024*1024) return;
+    shell->bytes=malloc(node.size_bytes);
+    if (!shell->bytes) return;
+    if (!efs_read(fs,"/bin/sh.exe",0,shell->bytes,node.size_bytes,&n) &&
+        n==node.size_bytes && !memcmp(shell->bytes,"EDOS",4)) shell->size=n;
+}
+
+static void retireAliases(Efs *fs,File *shell) {
+    const char *aliases[]={"/bin/busybox.exe","/bin/hush.exe"};
+    EfsInode node;
+    if (!shell->size || !present(fs,"/bin/bash.exe")) return;
+    for (unsigned i=0;i<sizeof aliases/sizeof *aliases;i++) {
+        strcpy(shell->path,aliases[i]);
+        if (!efs_lstat(fs,shell->path,&node) && node.mode==EFS_FILE &&
+            !node.uid && !(node.flags&EFS_IMMUTABLE) && matches(fs,shell,&node)==1) {
+            int err=efs_remove(fs,shell->path);
+            FsSerialPrintf("Installer: %s %s\n",err ? "Could not retire" : "Retired",shell->path);
+        }
+    }
+}
+
 static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
     // Reserve replacements before publishing any of them. Temporary names
     // must be unused. Never clean up a file left by a different operation.
     char staged[sizeof src->files / sizeof *src->files][24] = {{0}};
     int ok = 0;
+    File legacy={0};
     if (!adding && !systemLayout(fs)) return 0;
     for (unsigned i = adding ? 1 : 0; i < src->count; ++i) {
         File *f = &src->files[i];
@@ -1421,6 +1507,7 @@ static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
             efs_setattr(fs, temp, old.uid, old.gid, old.permissions)) goto done;
     }
     if (!DiskFlush(disk)) goto done;
+    if (!adding) saveLegacyShell(fs,&legacy);
     // The manifest, kernel and version label are the final three changes.
     for (unsigned step = 0; step < src->count; ++step) {
         unsigned i = step;
@@ -1431,8 +1518,10 @@ static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
         staged[i][0] = 0;
         FsSerialPrintf("Installer: %s %s\n", adding ? "Added" : "Updated", src->files[i].path);
     }
+    if (!adding) retireAliases(fs,&legacy);
     ok = 1;
 done:
+    free(legacy.bytes);
     for (unsigned i = 0; i < src->count; ++i)
         if (staged[i][0]) efs_remove(fs, staged[i]);
     return DiskFlush(disk) && ok;
@@ -1455,10 +1544,8 @@ static void maintainFiles(Target *t, Efs *fs, const char *version, int adding) {
                "Replace system files and keep accounts, home and service settings.");
     dialogLine(8, PANEL, "Partitions and boot files on the ESP will be preserved.");
     dialogLine(10, WARNING, "Back up important files first. Do not interrupt disk writes.");
-    char expected[24], typed[24], label[60];
-    snprintf(expected, sizeof expected, "%s %u", adding ? "add" : "update", t->disk);
-    snprintf(label, sizeof label, "Type '%s' and press ENTER > ", expected);
-    if (!prompt(label, typed, 23) || strcmp(expected, typed)) goto done;
+    if (!confirmWrites(t,adding ? "Add the selected files to this installation."
+                                : "Replace system files on this installation.")) goto done;
     page(0, "Maintaining EFI64-DOS", 11, "Please wait while Setup checks the target.");
     if (!sameDisk(t) || pairedEsp(t, t->efs) != t->esp) {
         notice("Target disk changed. No files were written.");
