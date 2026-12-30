@@ -82,6 +82,10 @@ It removes root-owned, mutable copies of `busybox.exe` and `hush.exe` from
 `/bin` only if they match the previous shell and the installed manifest
 identifies the BusyBox bundle.
 
+Setup groups the display server, Explorer and Preferences together. On a
+system with the desktop installed, Update restores a missing `/bin/PREFS.EXE`
+when the installation media includes it.
+
 Update leaves the ESP, partition tables, home directories, account databases,
 existing runit and service scripts, DEMO.C and separately downloaded programs
 in place. It installs the required OpenSSL service and creates missing system
@@ -290,7 +294,7 @@ the catalog entry. Both toolchain downloads require a network connection.
 Boot the installed disk and run `setup` or `setup.exe` from any directory. Bash resolves the EDOS client through PATH. The kernel checks the executable path before opening the maintenance menu. Press **A** for Add Features. Select missing programs with **Space** and press **Enter** to build and add them to C:. **Q** cancels the selection. Setup skips existing paths and never enters the partition planner. It writes each completed build to a temporary file before renaming it. If a disk write fails, earlier additions remain installed. Retry after freeing space. The release fixes the catalog and recipe revisions at build time.
 
 To update a recipe, review the corresponding checkout and run
-`python3 system/tools/packages.py --pin MAKE.EXE 0 pdpmake` from the workspace, review the generated
+`python3 system/tools/packages.py --pin HELLO.EXE 0 test` from the workspace, review the generated
 diff and ensure every revision is public before rebuilding. Set TLS_ROOTS
 to a public Mozilla PEM bundle containing both anchors if the Homebrew default
 is unavailable. Treat the media and the pinned code as trusted. The installer runs in the kernel. Guest TinyCC runs in Ring 3 with a private RAM file interface.
@@ -298,3 +302,25 @@ is unavailable. Treat the media and the pinned code as trusted. The installer ru
 ## License
 
 Original EFI64-DOS contributions use [GPL-2.0-only OR GPL-3.0-or-later](LICENSE), subject to the exceptions listed there.
+
+### Perl and GNU Autotools
+
+Select **GNU Autotools** in Custom Setup or run `setup` and choose **Add
+Features** on an installed system. Setup selects Perl and GNU Make as
+dependencies. Perl and Make can be installed individually. Plan for at
+least 40 MiB of free EFS space and 2,000 free inodes for all three.
+The network packages are separate from the ISO.
+
+The Perl and Autotools package branches each carry an EDT1 file named
+`f00`. Its catalog digest covers the whole tree, including all paths.
+The little-endian format is a four-byte magic, a 32-bit count, then a
+NUL-terminated absolute ASCII path, 32-bit length and file bytes for each
+entry. Setup validates paths, sizes and duplicates before writing. The
+last file identifies a completed package. Retry interrupted downloads
+from Add Features. Local changes are preserved.
+
+Build `autotools-guest` and `gnu_make`, then run
+`python3 system/tools/package_tree.py cmake-build-debug build/packages`.
+Use the built make.exe as Make's f00. Publish the corresponding source
+and licenses with each package. Run the catalog pin command for
+`make.exe`, `perl.exe` and `autoreconf` against their respective checkouts.

@@ -800,7 +800,7 @@ void RunSetup(void) {
 }
 
 typedef PackageFile File;
-enum { MENU_LIMIT = 64 };
+enum { MENU_LIMIT = 80 };
 
 static const char *const userlandFiles[] = {
 #include "userland.inc"
@@ -956,7 +956,7 @@ typedef struct {
     const char *release;
     UINT8 *esp;
     unsigned espSectors;
-    File files[MENU_LIMIT + 4 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT];
+    File *files;
     unsigned count;
 } Source;
 
@@ -981,8 +981,10 @@ static void meter(const char *units, unsigned done, unsigned total) {
 
 // Snapshot all inputs before formatting. Only the manifest's system files
 // are installed, never private files added to C: after boot.
+enum { FILE_CAPACITY = MENU_LIMIT + 4 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT + TREE_LIMIT };
+
 static int addFile(Source *src, const char *path) {
-    if (src->count >= sizeof src->files / sizeof *src->files || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
+    if (src->count >= FILE_CAPACITY || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
         strchr(path, ':') || strstr(path, "//") || strstr(path, "/./") || strstr(path, "/../"))
         return 0;
     if (src->media) {
@@ -1046,6 +1048,9 @@ static int present(Efs *fs, const char *path) {
 // Use the trusted media catalog, never file names supplied by the target.
 static int chooseFiles(Source *src, int features, Efs *targetFs) {
     int update = targetFs && !features;
+    src->files = HeapTryAlloc(FILE_CAPACITY * sizeof(File));
+    if (!src->files) return 0;
+    memset(src->files,0,FILE_CAPACITY * sizeof(File));
     if (!FsFlushWrites() || !addFile(src, "/INSTALL.LST"))
         return 0;
     File *list = &src->files[0];
@@ -1139,36 +1144,43 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
             return -1;
         }
     }
-    // GUI.EXE always starts EXPLORER.EXE. Keep their selection in sync.
-    int server=-1,desktop=-1;
-    if (!features) {
-        for (unsigned i=0;i<count;i++) {
-            if (!strcmp(items[i].path,"/bin/GUI.EXE")) server=i;
-            if (!strcmp(items[i].path,"/bin/EXPLORER.EXE")) desktop=i;
-        }
-        if ((server<0)!=(desktop<0)) return 0;
-        if (server>=0) {
-            items[desktop].required=items[server].required=items[desktop].required || items[server].required;
-            items[desktop].selected=items[server].selected=items[server].required || items[server].selected;
-        }
-    }
     if (features) {
         java = library = -1;
         for (unsigned i = 0; i < count; ++i) {
             if (!strcmp(items[i].path, "/bin/JAVA.EXE")) java = i;
             if (!strcmp(items[i].path, "/classpath.jar")) library = i;
-            if (!strcmp(items[i].path, "/bin/GUI.EXE")) server = i;
-            if (!strcmp(items[i].path, "/bin/EXPLORER.EXE")) desktop = i;
         }
         if (library < 0) java = -1;
-        if (desktop < 0) server = -1;
     }
-    int git = -1, rust = -1, cargo = -1;
+    // Explorer exposes Preferences even on systems upgraded from a build
+    // that predated PREFS.EXE. Select the desktop as a unit on that upgrade.
+    int server=-1,desktop=-1,prefs=-1;
+    for (unsigned i=0;i<count;i++) {
+        if (!strcmp(items[i].path,"/bin/GUI.EXE")) server=i;
+        if (!strcmp(items[i].path,"/bin/EXPLORER.EXE")) desktop=i;
+        if (!strcmp(items[i].path,"/bin/PREFS.EXE")) prefs=i;
+    }
+    if (!features && (server<0)!=(desktop<0)) return 0;
+    int group[]={server,desktop,prefs};
+    if (server>=0 && desktop>=0 && !features) {
+        int required=items[server].required || items[desktop].required ||
+                     (prefs>=0 && items[prefs].required);
+        for (unsigned i=0;i<sizeof group/sizeof *group;i++) {
+            if (group[i]<0) continue;
+            items[group[i]].required=required;
+            items[group[i]].selected=required || items[server].selected;
+        }
+    }
+    int git = -1, rust = -1, cargo = -1, perl = -1, tools = -1, make = -1;
     for (unsigned i=0; i<count; i++) {
+        if (!strcmp(items[i].path,"/usr/bin/perl.exe")) perl=i;
+        if (!strcmp(items[i].path,"/usr/bin/autoreconf")) tools=i;
+        if (!strcmp(items[i].path,"/bin/make.exe")) make=i;
         if (!strcmp(items[i].path,"/usr/bin/git.exe")) git=i;
         if (!strcmp(items[i].path,"/usr/bin/rustc.exe")) rust=i;
         if (!strcmp(items[i].path,"/usr/bin/cargo.exe")) cargo=i;
     }
+    if (tools>=0 && (perl<0 || make<0)) return 0;
     if (cargo>=0 && (git<0 || rust<0)) return 0;
     unsigned cursor = 0, first = 0;
     while (!update && (features || !graphical || !express)) {
@@ -1182,6 +1194,9 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
+                 (int)i==perl ? "Perl interpreter and modules (23 MiB)" :
+                 (int)i==tools ? "GNU Autotools (6 MiB, selects Perl and Make)" :
+                 (int)i==make ? "GNU Make" :
                  (int)i==git ? "Git (HTTPS clone and fetch, 4 MiB)" :
                  (int)i==rust ? "Rust compiler, linker and sysroot (201 MiB)" :
                  (int)i==cargo ? "Cargo (19 MiB, selects Git and rustc)" :
@@ -1211,15 +1226,22 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         if ((c == 'k' || c == KEY_UP) && cursor) cursor--;
         if (c == ' ' && !items[cursor].required && !(features && items[cursor].installed)) {
             items[cursor].selected = !items[cursor].selected;
+            if ((int)cursor==tools && items[tools].selected)
+                items[perl].selected=items[make].selected=1;
+            if (tools>=0 && ((int)cursor==perl || (int)cursor==make) &&
+                !items[cursor].selected && !items[tools].installed) items[tools].selected=0;
             if (cargo>=0 && (int)cursor==cargo && items[cargo].selected) {
                 items[git].selected=items[rust].selected=1;
             } else if (cargo>=0 && ((int)cursor==git || (int)cursor==rust) &&
                        !items[cursor].selected && !items[cargo].installed) {
                 items[cargo].selected=0;
             }
-            if (server>=0 && ((int)cursor==server || (int)cursor==desktop)) {
-                int other = (int)cursor == server ? desktop : server;
-                if (!features || !items[other].installed) items[other].selected = items[cursor].selected;
+            if ((int)cursor==server || (int)cursor==desktop || (int)cursor==prefs) {
+                for (unsigned i=0;i<sizeof group/sizeof *group;i++) {
+                    int j=group[i];
+                    if (j>=0 && !items[j].required && !(features && items[j].installed))
+                        items[j].selected=items[cursor].selected;
+                }
             }
             if (java >= 0 && ((int)cursor == java || (int)cursor == library)) {
                 int other = (int)cursor == java ? library : java;
@@ -1243,8 +1265,8 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         } else if (items[i].selected && items[i].remote && !items[i].installed) {
             File *file = &src->files[src->count];
             const char *const *outputs;
-            if (src->count + PackageOutputs(items[i].path, &outputs) > sizeof src->files / sizeof *src->files) return 0;
-            int added = PackageBuild(items[i].path, file, progress);
+            if (src->count + PackageOutputs(items[i].path, &outputs) > FILE_CAPACITY) return 0;
+            int added = PackageBuild(items[i].path, file, FILE_CAPACITY-src->count, progress);
             if (!added) return -2;
             src->count += added;
         } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
@@ -1266,7 +1288,7 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
     free(list->bytes);
     list->bytes = snapshot;
     list->size = used;
-    if (src->count >= sizeof src->files / sizeof *src->files) return 0;
+    if (src->count >= FILE_CAPACITY) return 0;
     File *version = &src->files[src->count++];
     strcpy(version->path, VERSION_PATH);
     const char *release = src->release ? src->release : SETUP_VERSION;
@@ -1310,7 +1332,7 @@ static int compilerMatches(Efs *fs,const char *path,size_t size,const UINT8 *byt
 static int addFeature(const File *file) {
     CHAR8 temp[32], target[256] = "C:";
     FsDirEntry entry;
-    int binary = PackageBinaryFile(file->path);
+    int binary = file->tree || PackageBinaryFile(file->path);
     if (!PackageKnown(file->path) && !binary) return 0;
     strcpy((char *)target + 2, file->path);
     // Rerunning Setup on an installed OS may be the first use of rustlib.
@@ -1373,6 +1395,7 @@ static void addFeatures(void) {
         key();
     }
     for (unsigned i = 0; i < src.count; ++i) free(src.files[i].bytes);
+    free(src.files);
 }
 
 // Remove whole menu items that run the disk installer. Padding with spaces
@@ -1803,6 +1826,7 @@ static void deploy(Target *t) {
         free(src.esp);
         for (unsigned i = 0; i < src.count; ++i)
             free(src.files[i].bytes);
+        free(src.files);
         if (ready >= 0)
             notice("Source, space or target check failed. No installation writes.");
         return;
@@ -1813,6 +1837,9 @@ static void deploy(Target *t) {
     int ok = LinuxCommit(t->disk,0) && install(t,&src) && LinuxCommit(t->disk,1);
     SecureClear(&src.identity,sizeof src.identity);
     LinuxDiscard();
+    for (unsigned i=0;i<src.count;i++) free(src.files[i].bytes);
+    free(src.files);
+    free(src.esp);
     finish(t, ok);
 }
 
@@ -1931,10 +1958,13 @@ static void retireAliases(Efs *fs,File *shell) {
 static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
     // Reserve replacements before publishing any of them. Temporary names
     // must be unused. Never clean up a file left by a different operation.
-    char staged[sizeof src->files / sizeof *src->files][24] = {{0}};
+    char (*staged)[24];
     int ok = 0;
     File legacy={0};
     if (!adding && !systemLayout(fs)) return 0;
+    staged = HeapTryAlloc(src->count * sizeof(*staged));
+    if (!staged) return 0;
+    memset(staged,0,src->count * sizeof(*staged));
     for (unsigned i = adding ? 1 : 0; i < src->count; ++i) {
         File *f = &src->files[i];
         EfsInode old;
@@ -1980,6 +2010,7 @@ done:
     free(legacy.bytes);
     for (unsigned i = 0; i < src->count; ++i)
         if (staged[i][0]) efs_remove(fs, staged[i]);
+    free(staged);
     return DiskFlush(disk) && ok;
 }
 
@@ -2026,6 +2057,7 @@ static void maintainFiles(Target *t, Efs *fs, const char *version, int adding) {
     finish(t, ok);
 done:
     for (unsigned i = 0; i < src.count; ++i) free(src.files[i].bytes);
+    free(src.files);
 }
 
 // Only offer maintenance for a validated, adjacent EFI64-DOS ESP/EFS pair.
@@ -2163,6 +2195,7 @@ static void onlineUpdate(void) {
     restartSetup();
 done:
     for (unsigned i=0;i<src.count;i++) free(src.files[i].bytes);
+    free(src.files);
 }
 
 static void installedSetup(void) {

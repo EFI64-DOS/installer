@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
+#include <strings.h>
 /* The installer uses its trusted bootstrap TCC with a private RAM filesystem.
  * No compiler input is written to disk or looked up on a mounted target. */
 #include "packages.h"
@@ -330,7 +331,52 @@ static int binaryFiles(const Package *package, PackageFile *out) {
     return work->count;
 }
 
-int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char *)) {
+// EDT1 is a single catalog-locked archive member. Verify the complete
+// stream in RAM before exposing any output to the installation paths.
+static int treeFiles(const char *entry, PackageFile *out, unsigned capacity) {
+    Input *input = work->files;
+    if (work->count != 1 || input->size < 8 || memcmp(input->bytes,"EDT1",4)) return 0;
+    const uint8_t *p = input->bytes + 8, *end = input->bytes + input->size;
+    uint32_t count;
+    memcpy(&count, p-4, 4);
+    if (!count || count > TREE_LIMIT || count > capacity) return 0;
+    unsigned i = 0;
+    for (; i < count; ++i) {
+        const uint8_t *nul = memchr(p,0,end-p);
+        if (!nul || nul-p > 253 || end-nul < 5) goto fail;
+        const char *path = (const char *)p;
+        if (strncmp(path,"/usr/bin/",9) && strncmp(path,"/usr/share/",11) &&
+            strncmp(path,"/usr/lib/perl5/",15) && strcmp(path,"/usr/local/share/config.site")) goto fail;
+        unsigned len = 0;
+        for (const char *c = path+1;; c++) {
+            if (!*c || *c == '/') {
+                if (!len || len > 55 || c[-1]=='.' || c[-1]==' ') goto fail;
+                if (!*c) break;
+                len = 0;
+            } else if (*c < 32 || *c > 126 || strchr("\\:*?\"|<>", *c)) goto fail;
+            else ++len;
+        }
+        if ((i+1 == count) != (!strcmp(path,entry))) goto fail;
+        for (unsigned j=0; j<i; ++j) if (!strcasecmp(path,out[j].path)) goto fail;
+        uint32_t size;
+        memcpy(&size,nul+1,4);
+        p = nul+5;
+        if (!size || size > (size_t)(end-p)) goto fail;
+        strcpy(out[i].path,path);
+        out[i].tree = 1;
+        out[i].size = size;
+        out[i].bytes = HeapTryAlloc(size);
+        if (!out[i].bytes) goto fail;
+        memcpy(out[i].bytes,p,size);
+        p += size;
+    }
+    if (p == end) return count;
+fail:
+    while (i) free(out[--i].bytes);
+    return 0;
+}
+
+int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*progress)(const char *)) {
     const Package *package = findPackage(path);
     if (!package) return 0;
     if (!work) {
@@ -351,8 +397,10 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
     int gcc = !strcmp(path, "/bin/GCC.EXE");
     int rust = !strcmp(path, "/usr/bin/rustc.exe");
     int cargo = !strcmp(path, "/usr/bin/cargo.exe");
-    unsigned limit = rust ? 96u<<20 : gcc ? 32u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
-    work->tarLimit = rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 80u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
+    int tree = !strcmp(path,"/usr/bin/perl.exe") || !strcmp(path,"/usr/bin/autoreconf");
+    if (capacity < (package->binary ? package->binary : 1)) return 0;
+    unsigned limit = tree ? 16u<<20 : rust ? 96u<<20 : gcc ? 32u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
+    work->tarLimit = tree ? 32u<<20 : rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 80u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
     free(work->tar);
     free(work->gzip);
     work->tar = NULL;
@@ -373,7 +421,7 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
     if (package->binary) {
         free(work->gzip);
         work->gzip = NULL;
-        int count = binaryFiles(package, out);
+        int count = tree ? treeFiles(path, out, capacity) : binaryFiles(package, out);
         free(work->tar);
         work->tar = NULL;
         return count;

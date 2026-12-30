@@ -36,5 +36,16 @@
 ! /usr/include/curses.h
 ! /usr/lib64/libefi64dos_musl.a
 ! /usr/lib64/libncurses.a
+! /usr/bin/pkgconf.exe
+! /usr/bin/pkg-config.exe
+! /usr/lib64/libpkgconf.a
+! /usr/lib/pkgconfig/efi64dos.pc
+! /usr/lib/pkgconfig/ncurses.pc
+! /usr/lib/pkgconfig/libpkgconf.pc
+! /usr/include/pkgconf/libpkgconf/libpkgconf.h
+! /usr/include/pkgconf/libpkgconf/libpkgconf-api.h
+! /usr/include/pkgconf/libpkgconf/bsdstubs.h
+! /usr/include/pkgconf/libpkgconf/iter.h
+! /usr/include/pkgconf/libpkgconf/stdinc.h
 ?+ /DEMO.C
 ?+ /bin/NANO.EXE
