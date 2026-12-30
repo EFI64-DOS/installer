@@ -290,7 +290,14 @@ static int binaryFiles(const Package *package, PackageFile *out) {
     if (work->count != package->binary || work->count > PACKAGE_LIMIT) return 0;
     for (unsigned i = 0; i < work->count; ++i) {
         Input *f = &work->files[i];
-        if (!strcmp(package->outputs[i], "/usr/lib64/libedoscrt.a")) {
+        // Non-executable members have fixed catalog destinations and have
+        // already passed the same ordered SHA-256 lock as the executables.
+        const char *dest = package->outputs[i];
+        if (!strncmp(dest, "/usr/lib/rustlib/", 17) || !strncmp(dest, "/usr/share/", 11)) {
+            if (!f->size) return 0;
+            continue;
+        }
+        if (!strcmp(dest, "/usr/lib64/libedoscrt.a")) {
             if (f->size < 8 || memcmp(f->bytes, "!<arch>\n", 8)) return 0;
             continue;
         }
@@ -342,8 +349,10 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
                              !media(&work->library,"C:/usr/lib64/libncurses.a"))) return 0;
     work->count = work->used = 0;
     int gcc = !strcmp(path, "/bin/GCC.EXE");
-    unsigned limit = gcc ? 14u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
-    work->tarLimit = gcc ? 36u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
+    int rust = !strcmp(path, "/usr/bin/rustc.exe");
+    int cargo = !strcmp(path, "/usr/bin/cargo.exe");
+    unsigned limit = rust ? 96u<<20 : gcc ? 32u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
+    work->tarLimit = rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 80u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
     free(work->tar);
     free(work->gzip);
     work->tar = NULL;
@@ -361,7 +370,14 @@ int PackageBuild(const char *path, PackageFile *out, void (*progress)(const char
         progress("Checking files against the installer SHA-256 lock...");
         if (!unpack(a, length)) return 0;
     }
-    if (package->binary) return binaryFiles(package, out);
+    if (package->binary) {
+        free(work->gzip);
+        work->gzip = NULL;
+        int count = binaryFiles(package, out);
+        free(work->tar);
+        work->tar = NULL;
+        return count;
+    }
     strcpy(out->path,path);
     snprintf(message, sizeof(message), "Compiling %s in RAM with TinyCC...", path);
     progress(message);

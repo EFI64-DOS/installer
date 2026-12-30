@@ -3,6 +3,9 @@
 #include "installer.h"
 #include "linux_setup.h"
 #include "online.h"
+#include "offline_hash.h"
+#include "clock.h"
+#include "dev.h"
 #include "setup_version.h"
 #include <strings.h>
 #include "packages.h"
@@ -797,7 +800,7 @@ void RunSetup(void) {
 }
 
 typedef PackageFile File;
-enum { MENU_LIMIT = 48 };
+enum { MENU_LIMIT = 64 };
 
 static const char *const userlandFiles[] = {
 #include "userland.inc"
@@ -809,11 +812,138 @@ enum { INIT_COUNT = sizeof initFiles / sizeof *initFiles };
 enum { USERLAND_COUNT = sizeof userlandFiles / sizeof *userlandFiles };
 
 typedef struct {
+    char full[65], login[32], host[64], encoded[160];
+} Identity;
+
+static int identityField(int row,const char *label,char *value,unsigned capacity,int secret) {
+    unsigned n=0;
+    char mask[48];
+    memset(mask,'*',sizeof mask);
+    if (secret) KbdSecret(1);
+    int accepted=0;
+    for (;;) {
+        value[n]=0;
+        unsigned shown=n>46 ? 46 : n;
+        dialogLine(row,FIELD," %-16s %.*s_",label,shown,secret ? mask : value+n-shown);
+        if (!graphical) refresh();
+        int c=graphical ? GuiSetupKey() : getch();
+        if (c==27 || c==3) break;
+        if (c=='\n' || c=='\r' || c==KEY_ENTER) {
+            if (!n) continue;
+            accepted=1;
+            break;
+        }
+        if (c==KEY_BACKSPACE || c==8 || c==127) {
+            if (n) n--;
+        } else if (c>=32 && c<=126 && n+1<capacity) value[n++]=c;
+    }
+    if (secret) KbdSecret(0);
+    if (accepted) dialogLine(row,PANEL," %-16s %s",label,secret ? "********" : value);
+    return accepted;
+}
+
+static int collectIdentity(Identity *id) {
+    static const char lower[]="abcdefghijklmnopqrstuvwxyz";
+    static const char loginChars[]="abcdefghijklmnopqrstuvwxyz0123456789_-";
+    static const char hostChars[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+    char password[128]={0},repeat[128]={0};
+    int ok=0;
+    page(4,"Your account and computer",18,"ENTER = Next   BACKSPACE = Erase   ESC = Cancel");
+    dialogLine(2,TITLE,"Your account can use sudo to administer this computer.");
+    dialogLine(3,PANEL,"Sign in with the login name. Direct root login starts locked.");
+    for (;;) {
+        if (!identityField(5,"Full name",id->full,sizeof id->full,0)) goto done;
+        if (!strchr(id->full,':') && id->full[strspn(id->full," ")]) break;
+        dialogLine(15,WARNING,"Enter a name without a colon.");
+    }
+    for (;;) {
+        dialogLine(15,PANEL,"Use lowercase letters, digits, - or _. Start with a letter.");
+        if (!identityField(7,"Login name",id->login,sizeof id->login,0)) goto done;
+        if (strchr(lower,id->login[0]) && !id->login[strspn(id->login,loginChars)] &&
+            strcmp(id->login,"root")) break;
+        notice("Invalid or reserved login name.");
+    }
+    for (;;) {
+        dialogLine(15,PANEL,"Use letters, digits and interior hyphens. Up to 63 characters.");
+        if (!identityField(9,"Hostname",id->host,sizeof id->host,0)) goto done;
+        if (!id->host[strspn(id->host,hostChars)] && *id->host!='-' &&
+            id->host[strlen(id->host)-1]!='-') break;
+    }
+    dialogLine(15,PANEL,"Choose a password of at least 8 characters.");
+    for (;;) {
+        if (!identityField(11,"Password",password,sizeof password,1) ||
+            !identityField(13,"Repeat password",repeat,sizeof repeat,1)) goto done;
+        if (strlen(password)>=8 && !strcmp(password,repeat)) break;
+        dialogLine(15,WARNING,"Passwords must match and have at least 8 characters. Retry.");
+        dialogLine(13,PANEL," ");
+    }
+    dialogLine(15,TITLE,"Preparing the account. Please wait...");
+    if (!graphical) refresh();
+    unsigned char salt[32];
+    if (DevRandom(salt,16)!=16) {
+        // A salt is public. On CPUs without RDRAND, mix per-install timing
+        // and identity for uniqueness. Never use this fallback for keys.
+        struct sha256 ctx;
+        uint64_t timing[]={ClockReference(),ClockUptimeMs(),__builtin_readcyclecounter()};
+        sha256_init(&ctx);
+        sha256_update(&ctx,timing,sizeof timing);
+        sha256_update(&ctx,id,sizeof *id);
+        sha256_sum(&ctx,salt);
+        SecureClear(&ctx,sizeof ctx);
+    }
+    AccountEncode(id->encoded,password,salt);
+    ok=1;
+done:
+    SecureClear(password,sizeof password);
+    SecureClear(repeat,sizeof repeat);
+    return ok;
+}
+
+static int configFile(Efs *fs,const char *path,unsigned mode,const char *fmt,...) {
+    char text[512],readback[512];
+    va_list args;
+    va_start(args,fmt);
+    int n=vsnprintf(text,sizeof text,fmt,args);
+    va_end(args);
+    size_t got=0;
+    EfsInode inode;
+    int ok=n>0 && n<sizeof text && !efs_create_as(fs,path,EFS_FILE,0,0,mode) &&
+        !efs_write(fs,path,0,text,n) && !efs_lstat(fs,path,&inode) &&
+        !inode.uid && !inode.gid && inode.permissions==mode &&
+        !efs_read(fs,path,0,readback,n,&got) && got==n && !memcmp(text,readback,n);
+    SecureClear(text,sizeof text);
+    SecureClear(readback,sizeof readback);
+    return ok;
+}
+
+static int provision(Efs *fs,const Identity *id) {
+    const char *dirs[]={"/etc","/home"};
+    for (unsigned i=0;i<2;i++) {
+        int rc=efs_create_as(fs,dirs[i],EFS_DIR,0,0,0755);
+        EfsInode st;
+        if ((rc && rc!=EFS_EXISTS) || efs_lstat(fs,dirs[i],&st) || st.mode!=EFS_DIR ||
+            efs_setattr(fs,dirs[i],0,0,0755)) return 0;
+    }
+    char home[48];
+    snprintf(home,sizeof home,"/home/%s",id->login);
+    return !efs_create_as(fs,"/home/root",EFS_DIR,0,0,0700) &&
+        !efs_create_as(fs,home,EFS_DIR,1000,1000,0700) &&
+        configFile(fs,"/etc/hostname",0644,"%s\n",id->host) &&
+        configFile(fs,"/etc/group",0644,"root:x:0:\nadmin:x:1000:%s\n",id->login) &&
+        configFile(fs,"/etc/gshadow",0600,"root:!::\nadmin:!::%s\n",id->login) &&
+        configFile(fs,"/etc/sudoers",0440,"root ALL=(ALL:ALL) ALL\n%%admin ALL=(ALL:ALL) ALL\n") &&
+        configFile(fs,"/etc/shadow",0600,"root:!:::::::\n%s:%s::0::7:::\n",id->login,id->encoded) &&
+        configFile(fs,"/etc/passwd",0644,"root:x:0:0:root:/home/root:/bin/sh.exe\n"
+            "%s:x:1000:1000:%s:%s:/bin/sh.exe\n",id->login,id->full,home);
+}
+
+typedef struct {
+    Identity identity;
     Efs *media;
     const char *release;
     UINT8 *esp;
     unsigned espSectors;
-    File files[MENU_LIMIT + 4 + PACKAGE_LIMIT + USERLAND_COUNT + INIT_COUNT];
+    File files[MENU_LIMIT + 4 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT];
     unsigned count;
 } Source;
 
@@ -1020,12 +1150,18 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         if (library < 0) java = -1;
         if (desktop < 0) server = -1;
     }
+    int git = -1, rust = -1, cargo = -1;
+    for (unsigned i=0; i<count; i++) {
+        if (!strcmp(items[i].path,"/usr/bin/git.exe")) git=i;
+        if (!strcmp(items[i].path,"/usr/bin/rustc.exe")) rust=i;
+        if (!strcmp(items[i].path,"/usr/bin/cargo.exe")) cargo=i;
+    }
+    if (cargo>=0 && (git<0 || rust<0)) return 0;
     unsigned cursor = 0, first = 0;
     while (!update && (features || !graphical || !express)) {
         page(features ? 0 : 3, features ? "Add Features" : "Select Components", 19,
              "UP/DOWN = Move    SPACE = Toggle    ENTER = Continue    Q = Cancel");
-        dialogLine(2, PANEL, features && targetFs ? "Select missing components. Existing files are kept." :
-                   features ? "Select downloads to add to C:. Existing files are kept." :
+        dialogLine(2, PANEL, features ? "Select features. GCC upgrades verified C-only GCC files." :
                    "Choose the files Setup should install. Required files are marked *.");
         dialogLine(3, TITLE, "     Component                                      Source");
         if (cursor<first) first=cursor;
@@ -1033,7 +1169,10 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         for (unsigned i = first; i < count && i < first + 11; i++)
             dialogLine(4+i-first, cursor == i ? FOCUS : FIELD, " [%c] %-46.46s %s",
                  items[i].required ? '*' : items[i].selected ? 'X' : ' ',
-                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C compiler (35 MiB)" :
+                 (int)i==git ? "Git (HTTPS clone and fetch, 4 MiB)" :
+                 (int)i==rust ? "Rust compiler, linker and sysroot (201 MiB)" :
+                 (int)i==cargo ? "Cargo (19 MiB, selects Git and rustc)" :
+                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C and C++ compilers (74 MiB)" :
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
                  items[i].installed ? "On disk" : PackageBinaryFile(items[i].path) ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
@@ -1059,6 +1198,12 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         if ((c == 'k' || c == KEY_UP) && cursor) cursor--;
         if (c == ' ' && !items[cursor].required && !(features && items[cursor].installed)) {
             items[cursor].selected = !items[cursor].selected;
+            if (cargo>=0 && (int)cursor==cargo && items[cargo].selected) {
+                items[git].selected=items[rust].selected=1;
+            } else if (cargo>=0 && ((int)cursor==git || (int)cursor==rust) &&
+                       !items[cursor].selected && !items[cargo].installed) {
+                items[cargo].selected=0;
+            }
             if (server>=0 && ((int)cursor==server || (int)cursor==desktop)) {
                 int other = (int)cursor == server ? desktop : server;
                 if (!features || !items[other].installed) items[other].selected = items[cursor].selected;
@@ -1120,27 +1265,67 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
     return 1;
 }
 
-// Publish each complete download by rename. Never replace an existing file.
+// Allow the two original, unmodified programs from the C-only package
+// da7129d to upgrade when the user selects the expanded compiler package.
+static const char *oldCompiler(const char *path,uint64_t size) {
+    if(size==36568416 && !strcmp(path,"/bin/CC1.EXE"))
+        return "5e2bc2ec463223be5be2eaae76aabfe7038c9b389f8fa7c56c09e57775714b5e";
+    if(size==61016 && !strcmp(path,"/bin/GCC.EXE"))
+        return "e1b1d1cfeb404ea2f7280bdd1a5eeffb64e8eb506c861fa95731af13575de3a3";
+    return NULL;
+}
+static int compilerMatches(Efs *fs,const char *path,size_t size,const UINT8 *bytes) {
+    const char *expected=oldCompiler(path,size),*hex="0123456789abcdef";
+    if(!expected) return 0;
+    struct sha256 hash;
+    uint8_t block[8192],digest[32];
+    sha256_init(&hash);
+    if(bytes) sha256_update(&hash,bytes,size);
+    else for(size_t pos=0;pos<size;) {
+        size_t n;
+        if(efs_read(fs,path,pos,block,sizeof block,&n) || !n) return 0;
+        sha256_update(&hash,block,n);
+        pos+=n;
+    }
+    sha256_sum(&hash,digest);
+    for(unsigned i=0;i<32;i++)
+        if(expected[2*i]!=hex[digest[i]>>4] || expected[2*i+1]!=hex[digest[i]&15]) return 0;
+    return 1;
+}
+
+// Publish complete downloads by rename. Preserve unrelated or modified files.
 static int addFeature(const File *file) {
     CHAR8 temp[32], target[256] = "C:";
     FsDirEntry entry;
     int binary = PackageBinaryFile(file->path);
     if (!PackageKnown(file->path) && !binary) return 0;
     strcpy((char *)target + 2, file->path);
+    // Rerunning Setup on an installed OS may be the first use of rustlib.
+    for (CHAR8 *slash=target+3; *slash; ++slash) {
+        if (*slash!='/') continue;
+        *slash=0;
+        int ok=FsFindPath(target,&entry) ? entry.IsDirectory && !entry.uid && !(entry.permissions&0022) :
+               FsCreateMode(target,1,&entry,0755);
+        *slash='/';
+        if (!ok) return 0;
+    }
     if (FsFindPath(target, &entry)) {
         // A previous interruption may have left a verified package member in place.
         if (!binary) return 0;
-        if (entry.IsDirectory || entry.FileSize!=file->size || entry.uid || (entry.permissions&0022)) return 0;
-        UINT8 *data=HeapTryAlloc(file->size);
+        if (entry.IsDirectory || entry.uid || (entry.permissions&0022)) return 0;
+        if (entry.FileSize!=file->size && !oldCompiler(file->path,entry.FileSize)) return 0;
+        UINT8 *data=HeapTryAlloc(entry.FileSize);
         if (!data) return 0;
-        int same=FsReadFile(&entry,data,file->size)==file->size && !memcmp(data,file->bytes,file->size);
+        int readOk=FsReadFile(&entry,data,entry.FileSize)==entry.FileSize;
+        int same=readOk && entry.FileSize==file->size && !memcmp(data,file->bytes,file->size);
+        int upgrade=readOk && !same && compilerMatches(NULL,file->path,entry.FileSize,data);
         free(data);
-        return same;
+        if (!upgrade) return same;
     }
     for (unsigned i = 0; i < 100; ++i) {
         snprintf((char *)temp, sizeof temp, "C:/SETUP%u.TMP", i);
         if (FsFindPath(temp, &entry)) continue;
-        if (!FsCreateMode(temp, 0, &entry, !strncmp(file->path, "/usr/lib64/", 11) ? 0644 : 0755)) return 0;
+        if (!FsCreateMode(temp, 0, &entry, (!strncmp(file->path,"/usr/lib",8) || !strncmp(file->path,"/usr/share/",11)) ? 0644 : 0755)) return 0;
         if (!FsWriteFile(&entry, file->bytes, file->size) || !FsFlushWrites() ||
             !FsRenamePath(temp, target)) {
             FsDeletePath(temp);
@@ -1554,7 +1739,7 @@ static int install(Target *t, Source *src) {
     Efs *fs = NULL;
     if (efs_mount(&fs, &dev))
         return 0;
-    int ok = populate(fs, src);
+    int ok = populate(fs, src) && provision(fs,&src->identity);
     efs_unmount(fs);
     if (!ok || efs_mount(&fs, &dev))
         return 0;
@@ -1587,6 +1772,7 @@ static void deploy(Target *t) {
     Source src = {0};
     int ready = chooseFiles(&src, 0, NULL);
     PackageCleanup();
+    if (ready > 0 && !collectIdentity(&src.identity)) ready=-1;
     if (ready > 0) FsSerialPrintf("Installer: Preparation complete\n");
     if (ready == -2) FsSerialPrintf("Installer: Network build failed\n");
     if (ready == -2)
@@ -1600,6 +1786,7 @@ static void deploy(Target *t) {
                    t->esp + 1, t->efs + 1);
     }
     if (ready <= 0 || !prepare(t, &src)) {
+        SecureClear(&src.identity,sizeof src.identity);
         free(src.esp);
         for (unsigned i = 0; i < src.count; ++i)
             free(src.files[i].bytes);
@@ -1611,6 +1798,7 @@ static void deploy(Target *t) {
     // Shrink before reusing space. Grow only after committing the larger
     // partition so an interrupted installation never truncates a grown FS.
     int ok = LinuxCommit(t->disk,0) && install(t,&src) && LinuxCommit(t->disk,1);
+    SecureClear(&src.identity,sizeof src.identity);
     LinuxDiscard();
     finish(t, ok);
 }
@@ -1750,7 +1938,8 @@ static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
             int equal = matches(fs, f, &old);
             if (equal < 0) goto done;
             if (equal) continue;
-            if (adding) goto done;
+            if (adding && ((old.permissions&0022) ||
+                !compilerMatches(fs,f->path,old.size_bytes,NULL))) goto done;
         } else if (rc != EFS_NOTFOUND) goto done;
         char temp[24];
         snprintf(temp, sizeof temp, "/SETUP-%u.NEW", i);
@@ -1906,8 +2095,9 @@ static void onlineUpdate(void) {
     dialogLine(3,PANEL,"Installed      %s",current);
     dialogLine(5,PANEL,"Latest stable  %s",release.tag);
     FsSerialPrintf("Installer: GitHub latest %s (%u bytes)\n",release.tag,release.size);
-    if (!strcmp(current,release.tag)) {
-        notice("You already have the latest release.");
+    if (!SetupReleaseNewer(current,release.tag)) {
+        notice(!strcmp(current,release.tag) ? "You already have the latest release."
+                                            : "There is no newer stable release available.");
         return;
     }
     dialogLine(7,PANEL,"Download %u MiB into memory and verify SHA-256.",(release.size+1048575)>>20);

@@ -130,7 +130,8 @@ typedef struct {
     Stream tcp;
     uint8_t *roots;
     size_t rootsSize, rootsPos;
-    char request[OS_TLS_MAX_REQUEST+1];
+    char request[2048];
+    void *payload;
     int overflow;
     size_t pending, used, capacity;
     uint8_t *response;
@@ -177,7 +178,7 @@ static int responseBytes(const void *buf,size_t n) {
 
 int TlsSocketPair(UserFd *files) {
     if (!active || !active->pending) return -1;
-    int fd=FdUnixPair(files,active->request,active->pending,responseBytes);
+    int fd=FdUnixPair(files,active->payload ? active->payload : active->request,active->pending,responseBytes);
     if (fd>=0) active->pending=0;
     return fd;
 }
@@ -191,7 +192,7 @@ static int transfer(Exchange *x,const char *host,uint16_t port,
     if (IpResolve(host,&ip)) return -EHOSTUNREACH;
     ip_addr_t addr={lwip_htonl(ip)};
     Stream *s=&x->tcp;
-    s->timeout=x->consume ? 600000 : 120000;
+    s->timeout=x->consume || x->capacity > (32u<<20) ? 600000 : 120000;
     s->start=s->activity=sys_now();
     s->pcb=tcp_new();
     if (!s->pcb) return -ENOMEM;
@@ -254,7 +255,9 @@ static int client(const char *host,uint16_t port,const void *request,size_t leng
     if (busy) return -EBUSY;
     busy=1;
     Exchange x={.response=response,.capacity=capacity,.pending=length,.consume=consume};
-    memcpy(x.request,request,length);
+    x.payload=HeapTryAlloc(length);
+    if (!x.payload) { busy=0; return -ENOMEM; }
+    memcpy(x.payload,request,length);
     FsDirEntry file;
     const char *path="C:/bin/OPENSSL.EXE";
     int rc=-ENOENT;
@@ -277,6 +280,7 @@ static int client(const char *host,uint16_t port,const void *request,size_t leng
     }
     free(image);
 done:
+    free(x.payload);
     busy=0;
     return rc;
 }
@@ -288,11 +292,11 @@ int TlsClient(const char *host,uint16_t port,const void *request,size_t length,
 
 int ReleaseGet(const char *host,const char *path,uint8_t *buf,size_t limit,
                int (*consume)(const uint8_t *,size_t),int json) {
-    char request[OS_TLS_MAX_REQUEST+1];
+    char request[2048];
     int n=snprintf(request,sizeof request,
         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: EFI64-DOS-Setup\r\n"
         "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",path,host);
-    if (n<=0 || n>OS_TLS_MAX_REQUEST) return 0;
+    if (n<=0 || n>=(int)sizeof request) return 0;
     int rc=client(host,443,request,n,buf,limit-1,consume);
     if (rc<=0) {
         FsSerialPrintf("Setup: HTTPS %s failed (%d)\n",host,rc);

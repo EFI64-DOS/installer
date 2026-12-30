@@ -67,7 +67,9 @@ int GuiSetupBegin(void) {
     return 1;
 }
 
+static int editing;
 void GuiSetupFooter(const char *keys) {
+    editing=strstr(keys,"ESC =")!=NULL;
     count=0;
     fill(left+4,bar-22,WIDTH-8,52,FACE);
     label(left+6,bar-21,keys,DARK);
@@ -95,6 +97,7 @@ void GuiSetupFooter(const char *keys) {
     }
     if (strstr(keys,"P =")) button(x,"Partitions",'p');
     if (strstr(keys,"SPACE = Toggle")) button(x+220,"Toggle",' ');
+    if (strstr(keys,"ESC =")) button(left+530,"Cancel",27);
     if (strstr(keys,"Q =")) button(left+530,"Cancel",'q');
 }
 
@@ -267,7 +270,13 @@ int GuiSetupKey(void) {
     while (!result) {
         CHAR8 ch;
         if (KbdTryGetChar(&ch)) {
-            if (ch==27) escape=1;
+            if (ch==27 && editing) {
+                // Consume arrow sequences without inserting navigation keys into passwords.
+                CHAR8 next;
+                if (KbdTryGetChar(&next) && next=='[') {
+                    while (KbdTryGetChar(&next) && next<0x40) {}
+                } else result=27;
+            } else if (ch==27) escape=1;
             else if (escape==1 && ch=='[') escape=2;
             else if (escape==2) {
                 result=ch=='A' ? 'k' : ch=='B' ? 'j' : 0;

@@ -2,6 +2,20 @@
 
 This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the ncurses disk installer. Setup removes both installer entries from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
 
+## Account and hostname
+
+Fresh installs and full reinstalls ask for a full name, login name, hostname
+and a password entered twice before the disk review. Both text and graphical
+Setup preserve case and mask password input. Use a lowercase login beginning
+with a letter, up to 31 characters. Digits, hyphens and underscores may follow.
+Use a single hostname label of up to 63 letters, digits or interior hyphens.
+Passwords accept 8–127 printable ASCII characters. Esc cancels the form.
+
+Setup creates the first user with UID 1000, primary group admin (GID 1000),
+and a private home directory. Use your password with `sudo -i` to administer
+the system. Root password login starts locked. Updates and additional
+components skip the form and leave existing account files in place.
+
 ## Graphical Setup (experimental)
 
 Choose **Graphical Setup (experimental)** on the installation medium. It draws
@@ -73,18 +87,20 @@ failure during replacement can leave a partially updated installation.
 Restart from the installation medium if recovery is necessary.
 
 New installations and updates record the media build in
-`/etc/efi64dos-release`. Release builds use the system revision in SOURCES.txt.
-Development builds show the local system revision with a dev prefix.
+`/etc/efi64dos-release`. The tag comes from the sibling `system/VERSION` file.
+Release media use `installer-0.1.0` or a release candidate such as
+`installer-0.1.0-rc.1`. Local builds append `-dev`. The release builder sets
+`EFI64DOS_RELEASE_MEDIA=ON` and retains exact source revisions in SOURCES.txt.
 Setup recognizes selected older releases by exact kernel SHA-256 and labels
 other installations without a marker as unversioned. Boot the medium for offline components, partition editing and full reinstalls.
 
 ## Online system updates
 
 Run `setup` as root on the installed system and press **U** or **Enter**.
-Setup queries GitHub's latest stable release for EFI64-DOS/system. If the
-installed tag matches, Setup stops before downloading the ISO. Otherwise
-compare the displayed builds. A development build or preview can be newer
-than the stable release. Press **D** to download, or any other key to go back.
+Setup queries GitHub's latest stable release for EFI64-DOS/system. Setup
+compares major, minor and patch numbers and skips equal or older stable
+versions. A stable release supersedes a development build or release candidate
+with the same numbers. Existing hash markers remain readable. Press **D** to download, or any other key to go back.
 Use **A** from the maintenance menu to add features without checking for updates.
 
 Setup needs working DNS, HTTPS, a trusted clock or NTP, and enough free RAM
@@ -101,8 +117,10 @@ media handy in case a write or power failure interrupts replacement.
 The installed kernel provides Setup, so older installations without this
 menu need a one-time media update to a build containing it.
 
-The reader supports the project's `installer-<commit>` tags, a first asset
-named `EFI64DOS-Installer.iso`, and the current El Torito boot layout.
+The reader supports `installer-MAJOR.MINOR.PATCH` tags and the legacy
+`installer-<commit>` format. Older hash-only clients need a one-time
+in-place update from numbered media. The first release asset must be
+`EFI64DOS-Installer.iso` with the current El Torito boot layout.
 An incompatible release or a changed bundle layout may require media.
 
 ## System directories
@@ -215,7 +233,7 @@ cmake -S system -B cmake-build-debug \
 cmake --build cmake-build-debug --target bootdisk bootiso -j4
 ```
 
-Extra inputs use their basenames on EFS. Use a quoted semicolon-separated list for multiple files. The generated manifest allows 48 entries including the kernel, up to 4096 bytes in total. Paths use printable ASCII and are limited to 253 bytes with at most 55 bytes per component.
+Extra inputs use their basenames on EFS. Use a quoted semicolon-separated list for multiple files. The generated manifest allows 64 entries including the kernel, up to 4096 bytes in total. Paths use printable ASCII and are limited to 253 bytes with at most 55 bytes per component.
 
 ## At installation time
 
@@ -241,12 +259,17 @@ The GNU Wget HTTPS subset ships as `/bin/wget.exe` with the required userland.
 
 ## Optional GCC and GNU binutils
 
-Select **GCC 17 C compiler** during installation or in Add Features. Setup
-downloads a pinned archive from EFI64-DOS/gnu and checks the SHA-256 lock
-and EDOS headers before writing CC1.EXE and GCC.EXE to /bin. The two files
-use about 35 MiB. TinyCC remains installed for assembly and linking. If an
-installation was interrupted, rerun Setup to add any missing file. Existing
-files must match the pinned bytes before Setup reuses them.
+Select **GCC 17 C and C++ compilers** during installation or in Add Features.
+Setup downloads a pinned archive from EFI64-DOS/gnu and checks the SHA-256
+lock and EDOS headers before writing GCC, G++, CC, C++, CPP, CC1 and CC1PLUS
+to `/bin`. Allow 74 MiB on EFS. TinyCC remains installed for assembly and
+linking. Use `g++ hello.cpp -o hello.exe` for freestanding C++ programs.
+The package does not include libstdc++.
+
+Rerun Setup to add missing files after an interrupted installation. Existing
+files must match the pinned bytes. Setup can also upgrade the two unmodified
+programs from the previous C-only package da7129d. It verifies each old
+file before replacing it.
 
 Select **GNU binutils** separately or together with GCC. Setup checks the
 pinned archive and installs AS, LD, AR, RANLIB, NM, SIZE, STRINGS, OBJCOPY,

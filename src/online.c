@@ -36,15 +36,53 @@ static char *member(char *p,const char *key) {
     return NULL;
 }
 
+// Parse canonical decimal components without relying on lexical ordering.
+// Nine digits fit in unsigned and match the media builder's limit.
+static int numbered(const char *tag,unsigned parts[3],const char **suffix) {
+    if (strncmp(tag,"installer-",10)) return 0;
+    const char *p=tag+10;
+    for (unsigned i=0;i<3;i++) {
+        if (i && *p++!='.') return 0;
+        size_t n=strspn(p,"0123456789");
+        if (!n || n>9 || (n>1 && *p=='0')) return 0;
+        parts[i]=0;
+        while (n--) parts[i]=parts[i]*10+(*p++-'0');
+    }
+    *suffix=p;
+    return 1;
+}
+
+static int stableTag(const char *tag) {
+    unsigned parts[3];
+    const char *suffix;
+    if (numbered(tag,parts,&suffix)) return !*suffix;
+    // Older installations may still be offered a pre-numbering release.
+    return !strncmp(tag,"installer-",10) && strlen(tag+10)>=7 &&
+           tag[10+strspn(tag+10,hex)]==0;
+}
+
+int SetupReleaseNewer(const char *current,const char *latest) {
+    unsigned have[3],want[3];
+    const char *suffix,*unused;
+    if (!numbered(current,have,&suffix)) return strcmp(current,latest)!=0;
+    if (!numbered(latest,want,&unused)) return 0;
+    for (unsigned i=0;i<3;i++)
+        if (have[i]!=want[i]) return have[i]<want[i];
+    // A stable build supersedes its own development and RC builds.
+    return *suffix=='-';
+}
+
 int LatestRelease(SetupRelease *r) {
     static uint8_t json[65536];
     if (!ReleaseGet("api.github.com","/repos" REPO "latest",json,sizeof json,NULL,1)) return 0;
     char *tag=member((char *)json,"tag_name"), *assets=member((char *)json,"assets");
-    if (!tag || strncmp(tag,"\"installer-",11) || !assets || *assets!='[') return 0;
-    size_t n=strspn(tag+11,hex);
-    if (n<7 || n>sizeof r->tag-11 || tag[11+n]!='"') return 0;
-    memcpy(r->tag,tag+1,n+10);
-    r->tag[n+10]=0;
+    if (!tag || *tag!='"' || !assets || *assets!='[') return 0;
+    ++tag;
+    size_t n=strcspn(tag,"\"");
+    if (n>sizeof r->tag-2 || tag[n]!='"') return 0;
+    memcpy(r->tag,tag,n);
+    r->tag[n]=0;
+    if (!stableTag(r->tag)) return 0;
     // The system release contract is a single installer ISO.
     char *obj=assets+1+strspn(assets+1," \r\n\t");
     if (*obj!='{') return 0;

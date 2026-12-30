@@ -3,10 +3,13 @@
 ! /bin/OPENSSL.EXE
 + /bin/JAVA.EXE
 + /classpath.jar
+?+ /bin/INSMOD.EXE
+?+ /bin/RMMOD.EXE
 ?+ /bin/DMESG.EXE
 ! /bin/LOGIN.EXE
-?+ /bin/PASSWD.EXE
-?+ /bin/SU.EXE
+! /bin/PASSWD.EXE
+! /bin/SU.EXE
+! /bin/SUDO.EXE
 ?+ /bin/CHPASSWD.EXE
 ?+ /bin/USERADD.EXE
 ?+ /bin/CHAGE.EXE
@@ -14,6 +17,7 @@
 ?+ /bin/EXPLORER.EXE
 ?+ /bin/NOTES.EXE
 ?+ /bin/TASKMGR.EXE
+?+ /bin/PREFS.EXE
 ?+ /usr/share/Chicago95.icn
 ?+ /bin/HELLO.EXE
 ?+ /bin/SKETCH.EXE

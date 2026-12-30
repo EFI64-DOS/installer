@@ -7,6 +7,7 @@ typedef struct {
     unsigned size;
 } SetupRelease;
 
+int SetupReleaseNewer(const char *current,const char *latest);
 int LatestRelease(SetupRelease *release);
 Efs *DownloadRelease(const SetupRelease *release, void (*progress)(unsigned,unsigned));
 void CloseRelease(Efs *media);

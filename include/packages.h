@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #pragma once
 #include <stdint.h>
-enum { PACKAGE_LIMIT = 12 };
+enum { PACKAGE_LIMIT = 48, PACKAGE_TOTAL = 80 };
 unsigned PackageOutputs(const char *path, const char *const **paths);
 int PackageBinaryFile(const char *path);
 int PackageKnown(const char *path);
