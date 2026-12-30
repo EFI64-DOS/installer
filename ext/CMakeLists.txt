@@ -3,7 +3,7 @@
 set(archive "${CMAKE_CURRENT_BINARY_DIR}/e2fs.tar.xz")
 set(src "${CMAKE_CURRENT_BINARY_DIR}/e2fsprogs-1.47.2")
 set(digest 08242e64ca0e8194d9c1caad49762b19209a06318199b63ce74ae4ef2d74e63c)
-# Installer releases include the unmodified upstream archive in SOURCE.TGZ.
+# Installer releases include the unmodified upstream archive in SOURCE.TXZ.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/e2fs.tar.xz")
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/e2fs.tar.xz" actual)
     if(NOT actual STREQUAL digest)
