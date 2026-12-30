@@ -7,6 +7,8 @@ void GuiSetupPage(int step,const char *title,int height,const char *keys);
 void GuiSetupRow(int row,int color,const char *text);
 void GuiSetupFooter(const char *keys);
 void GuiSetupProgress(unsigned done,unsigned total);
+enum { GUI_BACKTAB = GUI_ROW + 33, GUI_SUBMIT };
+void GuiSetupForm(int graphical, int x, int y, int width, int fields);
 int GuiSetupKey(void);
 enum { GUI_DRAG = GUI_ROW + 32, GUI_SCROLL = GUI_ROW + 64 };
 int GuiSetupMode(void);

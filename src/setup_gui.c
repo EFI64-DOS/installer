@@ -152,6 +152,31 @@ void GuiSetupProgress(unsigned done,unsigned total) {
     fill(left+21,y+1,574ull*done/total,14,BLUE);
 }
 
+// Both renderers use the same pointer and keyboard event loop for the form.
+// Register hit boxes once so repainting a field never consumes another slot.
+void GuiSetupForm(int graphical, int x, int y, int width, int fields) {
+    editing=1;
+    dragging=0;
+    int spacing;
+    if (graphical) {
+        x=left+20;
+        y=top+28+(y-1)*pitch+rowOffset;
+        spacing=pitch;
+        for (int i=0;i<count;i++)
+            if (hits[i].key=='\n') hits[i].key=GUI_SUBMIT;
+    } else {
+        fb=ConsoleFramebuffer();
+        count=0;
+        mx=fb.width/2;
+        my=fb.height/2;
+        x*=8;
+        y*=16;
+        spacing=16;
+    }
+    for (int i=0;i<fields;i++)
+        hit(x,y+2*i*spacing,width*8,spacing,GUI_ROW+i);
+}
+
 static int hitAtMouse(void) {
     for (int i=count-1;i>=0;i--)
         if (mx>=hits[i].x && mx<hits[i].x+hits[i].w &&
@@ -266,15 +291,17 @@ int GuiSetupConfirm(int final,const char *target,const char *effect) {
 
 int GuiSetupKey(void) {
     int result=0,escape=0;
-    cursor(1);
+    if (fb.pixels) cursor(1);
     while (!result) {
         CHAR8 ch;
         if (KbdTryGetChar(&ch)) {
             if (ch==27 && editing) {
                 // Consume arrow sequences without inserting navigation keys into passwords.
                 CHAR8 next;
-                if (KbdTryGetChar(&next) && next=='[') {
+                if (KbdTryGetChar(&next) && (next=='[' || next=='O')) {
+                    int csi=next=='[';
                     while (KbdTryGetChar(&next) && next<0x40) {}
+                    if (csi && next=='Z') result=GUI_BACKTAB;
                 } else result=27;
             } else if (ch==27) escape=1;
             else if (escape==1 && ch=='[') escape=2;
@@ -284,6 +311,7 @@ int GuiSetupKey(void) {
             } else result=ch=='\r' ? '\n' : ch;
         }
         INT32 dx,dy;
+        if (!fb.pixels) continue;
         int state=MousePoll(&dx,&dy);
         if (dx || dy) {
             cursor(0);
@@ -319,6 +347,6 @@ int GuiSetupKey(void) {
         __asm__ volatile("pause");
     }
     if (result<GUI_SCROLL) dragging=0;
-    cursor(0);
+    if (fb.pixels) cursor(0);
     return result;
 }

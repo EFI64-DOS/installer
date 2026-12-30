@@ -6,14 +6,22 @@ This component builds into the kernel so the installer can access the disk drive
 
 Fresh installs and full reinstalls ask for a full name, login name, hostname
 and a password entered twice before the disk review. Both text and graphical
-Setup preserve case and mask password input. Use a lowercase login beginning
+Setup display all five fields at once. Use Tab and Shift+Tab to move between
+fields in either direction, or click a field. Enter advances to the next
+field. Enter on Repeat password or the graphical Continue button validates
+the whole form. Setup focuses the first invalid field and keeps the other
+entries. Both password fields are masked.
+
+Use a lowercase login beginning
 with a letter, up to 31 characters. Digits, hyphens and underscores may follow.
 Use a single hostname label of up to 63 letters, digits or interior hyphens.
 Passwords accept 8–127 printable ASCII characters. Esc cancels the form.
 
 Setup creates the first user with UID 1000, primary group admin (GID 1000),
 and a private home directory. Use your password with `sudo -i` to administer
-the system. Root password login starts locked. Updates and additional
+the system. Fresh installations include `Defaults pwfeedback` in
+`/etc/sudoers` so sudo shows asterisks while you type. This reveals the
+length of the password. Root password login starts locked. Updates and additional
 components skip the form and leave existing account files in place.
 
 ## Graphical Setup (experimental)

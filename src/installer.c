@@ -815,67 +815,79 @@ typedef struct {
     char full[65], login[32], host[64], encoded[160];
 } Identity;
 
-static int identityField(int row,const char *label,char *value,unsigned capacity,int secret) {
-    unsigned n=0;
-    char mask[48];
-    memset(mask,'*',sizeof mask);
-    if (secret) KbdSecret(1);
-    int accepted=0;
-    for (;;) {
-        value[n]=0;
-        unsigned shown=n>46 ? 46 : n;
-        dialogLine(row,FIELD," %-16s %.*s_",label,shown,secret ? mask : value+n-shown);
-        if (!graphical) refresh();
-        int c=graphical ? GuiSetupKey() : getch();
-        if (c==27 || c==3) break;
-        if (c=='\n' || c=='\r' || c==KEY_ENTER) {
-            if (!n) continue;
-            accepted=1;
-            break;
-        }
-        if (c==KEY_BACKSPACE || c==8 || c==127) {
-            if (n) n--;
-        } else if (c>=32 && c<=126 && n+1<capacity) value[n++]=c;
-    }
-    if (secret) KbdSecret(0);
-    if (accepted) dialogLine(row,PANEL," %-16s %s",label,secret ? "********" : value);
-    return accepted;
-}
-
 static int collectIdentity(Identity *id) {
-    static const char lower[]="abcdefghijklmnopqrstuvwxyz";
-    static const char loginChars[]="abcdefghijklmnopqrstuvwxyz0123456789_-";
-    static const char hostChars[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+    enum { FULL, LOGIN, HOST, PASSWORD, REPEAT, FIELDS, FIRST_ROW=5 };
     char password[128]={0},repeat[128]={0};
-    int ok=0;
-    page(4,"Your account and computer",18,"ENTER = Next   BACKSPACE = Erase   ESC = Cancel");
+    struct {
+        const char *label;
+        char *value;
+        size_t capacity;
+        const char *hint;
+    } fields[FIELDS]={
+        {"Full name",id->full,sizeof id->full,"Enter your full name without a colon."},
+        {"Login name",id->login,sizeof id->login,"Start with a lowercase letter. Use lowercase letters, digits, - or _."},
+        {"Hostname",id->host,sizeof id->host,"Use letters, digits and interior hyphens. Up to 63 characters."},
+        {"Password",password,sizeof password,"Choose a password of at least 8 characters."},
+        {"Repeat password",repeat,sizeof repeat,"Repeat the password and press Enter to review."}
+    };
+    int ok=0,active=FULL;
+    const char *error=NULL;
+    page(4,"Your account and computer",18,"TAB / SHIFT+TAB or click = Select   ENTER = Next / Review   ESC = Cancel");
     dialogLine(2,TITLE,"Your account can use sudo to administer this computer.");
     dialogLine(3,PANEL,"Sign in with the login name. Direct root login starts locked.");
+    GuiSetupForm(graphical,left+2,graphical ? FIRST_ROW : top+FIRST_ROW,INNER,FIELDS);
+    KbdSecret(1);
     for (;;) {
-        if (!identityField(5,"Full name",id->full,sizeof id->full,0)) goto done;
-        if (!strchr(id->full,':') && id->full[strspn(id->full," ")]) break;
-        dialogLine(15,WARNING,"Enter a name without a colon.");
-    }
-    for (;;) {
-        dialogLine(15,PANEL,"Use lowercase letters, digits, - or _. Start with a letter.");
-        if (!identityField(7,"Login name",id->login,sizeof id->login,0)) goto done;
-        if (strchr(lower,id->login[0]) && !id->login[strspn(id->login,loginChars)] &&
-            strcmp(id->login,"root")) break;
-        notice("Invalid or reserved login name.");
-    }
-    for (;;) {
-        dialogLine(15,PANEL,"Use letters, digits and interior hyphens. Up to 63 characters.");
-        if (!identityField(9,"Hostname",id->host,sizeof id->host,0)) goto done;
-        if (!id->host[strspn(id->host,hostChars)] && *id->host!='-' &&
-            id->host[strlen(id->host)-1]!='-') break;
-    }
-    dialogLine(15,PANEL,"Choose a password of at least 8 characters.");
-    for (;;) {
-        if (!identityField(11,"Password",password,sizeof password,1) ||
-            !identityField(13,"Repeat password",repeat,sizeof repeat,1)) goto done;
-        if (strlen(password)>=8 && !strcmp(password,repeat)) break;
-        dialogLine(15,WARNING,"Passwords must match and have at least 8 characters. Retry.");
-        dialogLine(13,PANEL," ");
+        for (int i=0;i<FIELDS;i++) {
+            size_t n=strlen(fields[i].value);
+            unsigned shown=n>46 ? 46 : n;
+            char visible[47];
+            if (i>=PASSWORD) memset(visible,'*',shown);
+            else memcpy(visible,fields[i].value+n-shown,shown);
+            visible[shown]=0;
+            dialogLine(FIRST_ROW+2*i,i==active ? FOCUS : FIELD," %-16s %s%s",
+                       fields[i].label,visible,i==active ? "_" : "");
+        }
+        dialogLine(15,error ? WARNING : TITLE,"%s",error ? error : fields[active].hint);
+        if (!graphical) refresh();
+        int c=GuiSetupKey();
+        if (c==27 || c==3) goto done;
+        error=NULL;
+        if (c>=GUI_ROW && c<GUI_ROW+FIELDS) active=c-GUI_ROW;
+        else if (c==GUI_BACKTAB) active=(active+FIELDS-1)%FIELDS;
+        else if (c=='\t') active=(active+1)%FIELDS;
+        else if (c=='\n' && active<REPEAT) active++;
+        else if (c=='\n' || c==GUI_SUBMIT) {
+            // Validate the entire form, including fields skipped with Tab or the mouse.
+            size_t len=strlen(id->host);
+            if (strchr(id->full,':') || !id->full[strspn(id->full," ")]) active=FULL;
+            else if (*id->login<'a' || *id->login>'z' ||
+                     id->login[strspn(id->login,"abcdefghijklmnopqrstuvwxyz0123456789_-")] ||
+                     !strcmp(id->login,"root")) {
+                active=LOGIN;
+                error="Invalid or reserved login name.";
+            } else if (!len || *id->host=='-' || id->host[len-1]=='-' ||
+                       id->host[strspn(id->host,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")])
+                active=HOST;
+            else if (strlen(password)<8) active=PASSWORD;
+            else if (strcmp(password,repeat)) {
+                active=REPEAT;
+                SecureClear(repeat,sizeof repeat);
+                error="Passwords do not match. Repeat the password.";
+            } else break;
+            if (!error) error=fields[active].hint;
+        } else {
+            char *value=fields[active].value;
+            size_t n=strlen(value);
+            if (c==8 || c==127) {
+                if (n) value[n-1]=0;
+            } else if (c>=32 && c<=126) {
+                if (n+1<fields[active].capacity) {
+                    value[n]=c;
+                    value[n+1]=0;
+                } else error="Field is full. Use Backspace to erase.";
+            }
+        }
     }
     dialogLine(15,TITLE,"Preparing the account. Please wait...");
     if (!graphical) refresh();
@@ -894,6 +906,7 @@ static int collectIdentity(Identity *id) {
     AccountEncode(id->encoded,password,salt);
     ok=1;
 done:
+    KbdSecret(0);
     SecureClear(password,sizeof password);
     SecureClear(repeat,sizeof repeat);
     return ok;
@@ -931,7 +944,7 @@ static int provision(Efs *fs,const Identity *id) {
         configFile(fs,"/etc/hostname",0644,"%s\n",id->host) &&
         configFile(fs,"/etc/group",0644,"root:x:0:\nadmin:x:1000:%s\n",id->login) &&
         configFile(fs,"/etc/gshadow",0600,"root:!::\nadmin:!::%s\n",id->login) &&
-        configFile(fs,"/etc/sudoers",0440,"root ALL=(ALL:ALL) ALL\n%%admin ALL=(ALL:ALL) ALL\n") &&
+        configFile(fs,"/etc/sudoers",0440,"Defaults pwfeedback\nroot ALL=(ALL:ALL) ALL\n%%admin ALL=(ALL:ALL) ALL\n") &&
         configFile(fs,"/etc/shadow",0600,"root:!:::::::\n%s:%s::0::7:::\n",id->login,id->encoded) &&
         configFile(fs,"/etc/passwd",0644,"root:x:0:0:root:/home/root:/bin/sh.exe\n"
             "%s:x:1000:1000:%s:%s:/bin/sh.exe\n",id->login,id->full,home);
