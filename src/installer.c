@@ -981,7 +981,7 @@ static void meter(const char *units, unsigned done, unsigned total) {
 
 // Snapshot all inputs before formatting. Only the manifest's system files
 // are installed, never private files added to C: after boot.
-enum { FILE_CAPACITY = MENU_LIMIT + 4 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT + TREE_LIMIT };
+enum { FILE_CAPACITY = MENU_LIMIT + 4 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT + 2 * TREE_LIMIT };
 
 static int addFile(Source *src, const char *path) {
     if (src->count >= FILE_CAPACITY || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
@@ -1171,8 +1171,10 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
             items[group[i]].selected=required || items[server].selected;
         }
     }
+    int gccIndex=-1;
     int git = -1, rust = -1, cargo = -1, perl = -1, tools = -1, make = -1;
     for (unsigned i=0; i<count; i++) {
+        if (!strcmp(items[i].path,"/bin/GCC.EXE")) gccIndex=i;
         if (!strcmp(items[i].path,"/usr/bin/perl.exe")) perl=i;
         if (!strcmp(items[i].path,"/usr/bin/autoreconf")) tools=i;
         if (!strcmp(items[i].path,"/bin/make.exe")) make=i;
@@ -1186,7 +1188,7 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
     while (!update && (features || !graphical || !express)) {
         page(features ? 0 : 3, features ? "Add Features" : "Select Components", 19,
              "UP/DOWN = Move    SPACE = Toggle    ENTER = Continue    Q = Cancel");
-        dialogLine(2, PANEL, features ? "Select features. GCC upgrades verified C-only GCC files." :
+        dialogLine(2, PANEL, features ? "Select features. GCC includes GNU binutils." :
                    "Choose the files Setup should install. Required files are marked *.");
         dialogLine(3, TITLE, "     Component                                      Source");
         if (cursor<first) first=cursor;
@@ -1200,7 +1202,7 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
                  (int)i==git ? "Git (HTTPS clone and fetch, 4 MiB)" :
                  (int)i==rust ? "Rust compiler, linker and sysroot (201 MiB)" :
                  (int)i==cargo ? "Cargo (19 MiB, selects Git and rustc)" :
-                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC 17 C and C++ compilers (74 MiB)" :
+                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC, G++, libgcc, libstdc++ and binutils (110 MiB)" :
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
                  items[i].installed ? "On disk" : PackageBinaryFile(items[i].path) ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
@@ -1263,6 +1265,9 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
             for (unsigned j=0;j<INIT_COUNT;j++)
                 if (!addFile(src,initFiles[j])) return 0;
         } else if (items[i].selected && items[i].remote && !items[i].installed) {
+            // GCC already carries GNU as, ld and the other standalone tools.
+            if (!strcmp(items[i].path,"/bin/LD.EXE") && gccIndex>=0 &&
+                items[gccIndex].selected && !items[gccIndex].installed) continue;
             File *file = &src->files[src->count];
             const char *const *outputs;
             if (src->count + PackageOutputs(items[i].path, &outputs) > FILE_CAPACITY) return 0;
@@ -1307,6 +1312,29 @@ static const char *oldCompiler(const char *path,uint64_t size) {
         return "5e2bc2ec463223be5be2eaae76aabfe7038c9b389f8fa7c56c09e57775714b5e";
     if(size==61016 && !strcmp(path,"/bin/GCC.EXE"))
         return "e1b1d1cfeb404ea2f7280bdd1a5eeffb64e8eb506c861fa95731af13575de3a3";
+    // Previously published compiler and binutils packages (86f9110, ace93ed).
+    static const struct { const char *path; uint64_t size; const char *sha; } previous[]={
+        {"/bin/C++.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
+        {"/bin/CC.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
+        {"/bin/CC1.EXE", 36564320, "0bad3a27a61b336b46eb12da929c299233ddfb8b3f7bfa954c3a9cc0c4b48ddf"},
+        {"/bin/CC1PLUS.EXE", 38379896, "c98ee7b0d6dc3fad4573fc7bcb7e855d9036d04b3672ef7df8ebba267db506c7"},
+        {"/bin/CPP.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
+        {"/bin/G++.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
+        {"/bin/GCC.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
+        {"/bin/AR.EXE", 789336, "b51db263e8a0e29d606d52c94661a970d1cf9a9a5e40e4c03697badc350c1ff2"},
+        {"/bin/AS.EXE", 1416856, "be90cfd4441a38f2fbf8bcad60209a671ece70a5054d0c25e00202600d111a33"},
+        {"/bin/LD.EXE", 1331200, "38b1cd724335424c8bde7227b15742fb019ec408642de61803dfdb01051bac2c"},
+        {"/bin/NM.EXE", 837248, "e0858c79fa1e562a77bafa49676822592b55cd5b49b2a0a44291b94ac4d505ed"},
+        {"/bin/OBJCOPY.EXE", 944904, "4412303d9211f619abb72bf231dd7a13c746e7e7b47d924f098d846fd5167f02"},
+        {"/bin/OBJDUMP.EXE", 1995928, "7be6670f5412c813fc3c0a72e9cece17e405e782be83834794d8b030464782e2"},
+        {"/bin/RANLIB.EXE", 760616, "89c7efdd1556b266b24f3a2fe430143efa930131b186fe546c23f77a04d25b7d"},
+        {"/bin/SIZE.EXE", 760528, "8ca3c5aecaeb8bed1b286790852539a3f763b35559813b232d9781d6d627cf26"},
+        {"/bin/STRINGS.EXE", 764688, "ff78c21293e392d0112d44da2b65ed5f9456e8641b6d59126cee1ae7bcc295e8"},
+        {"/bin/STRIP.EXE", 781208, "b2f2ce4841ff08e6396a3b9f7dffaa25a6a6ebaf3ba4e885acc4216d4a61cf13"},
+        {"/usr/lib64/libedoscrt.a", 19732, "d8e536832336df868827360163fa2d53664b15340923ab23b005d123e600e4e8"},
+    };
+    for (unsigned i=0;i<sizeof previous/sizeof *previous;i++)
+        if (size==previous[i].size && !strcmp(path,previous[i].path)) return previous[i].sha;
     return NULL;
 }
 static int compilerMatches(Efs *fs,const char *path,size_t size,const UINT8 *bytes) {
@@ -1360,7 +1388,7 @@ static int addFeature(const File *file) {
     for (unsigned i = 0; i < 100; ++i) {
         snprintf((char *)temp, sizeof temp, "C:/SETUP%u.TMP", i);
         if (FsFindPath(temp, &entry)) continue;
-        if (!FsCreateMode(temp, 0, &entry, (!strncmp(file->path,"/usr/lib",8) || !strncmp(file->path,"/usr/share/",11)) ? 0644 : 0755)) return 0;
+        if (!FsCreateMode(temp, 0, &entry, (!strncmp(file->path,"/usr/include/",13) || !strncmp(file->path,"/usr/lib",8) || !strncmp(file->path,"/usr/share/",11)) ? 0644 : 0755)) return 0;
         if (!FsWriteFile(&entry, file->bytes, file->size) || !FsFlushWrites() ||
             !FsRenamePath(temp, target)) {
             FsDeletePath(temp);

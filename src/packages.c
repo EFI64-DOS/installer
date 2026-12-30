@@ -335,7 +335,16 @@ static int binaryFiles(const Package *package, PackageFile *out) {
 // stream in RAM before exposing any output to the installation paths.
 static int treeFiles(const char *entry, PackageFile *out, unsigned capacity) {
     Input *input = work->files;
-    if (work->count != 1 || input->size < 8 || memcmp(input->bytes,"EDT1",4)) return 0;
+    int gcc = !strcmp(entry,"/bin/GCC.EXE");
+    if (gcc) {
+        // unpack() verified both fragments against the same ordered SHA-256.
+        if (work->count!=2 || input[0].size!=(64u<<20) || !input[1].size ||
+            input[1].size>=(64u<<20) || input[0].bytes+input[0].size>input[1].bytes)
+            return 0;
+        memmove(input[0].bytes+input[0].size,input[1].bytes,input[1].size);
+        input[0].size+=input[1].size;
+    } else if (work->count!=1) return 0;
+    if (input->size < 8 || memcmp(input->bytes,"EDT1",4)) return 0;
     const uint8_t *p = input->bytes + 8, *end = input->bytes + input->size;
     uint32_t count;
     memcpy(&count, p-4, 4);
@@ -345,7 +354,23 @@ static int treeFiles(const char *entry, PackageFile *out, unsigned capacity) {
         const uint8_t *nul = memchr(p,0,end-p);
         if (!nul || nul-p > 253 || end-nul < 5) goto fail;
         const char *path = (const char *)p;
-        if (strncmp(path,"/usr/bin/",9) && strncmp(path,"/usr/share/",11) &&
+        if (gcc) {
+            static const char *const tools[] = {
+                "GCC.EXE","CC.EXE","G++.EXE","C++.EXE","CPP.EXE","CC1.EXE","CC1PLUS.EXE",
+                "AS.EXE","LD.EXE","AR.EXE","RANLIB.EXE","NM.EXE","SIZE.EXE","STRINGS.EXE",
+                "OBJCOPY.EXE","OBJDUMP.EXE","STRIP.EXE"
+            };
+            int allowed = !strncmp(path,"/usr/include/c++/",17) ||
+                          !strncmp(path,"/usr/include/gcc/",17) ||
+                          !strncmp(path,"/usr/share/licenses/gcc/",24) ||
+                          !strcmp(path,"/usr/lib64/libgcc.a") ||
+                          !strcmp(path,"/usr/lib64/libstdc++.a") ||
+                          !strcmp(path,"/usr/lib64/libedoscrt.a");
+            if (!strncmp(path,"/bin/",5))
+                for (unsigned j=0;j<sizeof tools/sizeof *tools;j++)
+                    if (!strcmp(path+5,tools[j])) allowed=1;
+            if (!allowed) goto fail;
+        } else if (strncmp(path,"/usr/bin/",9) && strncmp(path,"/usr/share/",11) &&
             strncmp(path,"/usr/lib/perl5/",15) && strcmp(path,"/usr/local/share/config.site")) goto fail;
         unsigned len = 0;
         for (const char *c = path+1;; c++) {
@@ -362,6 +387,17 @@ static int treeFiles(const char *entry, PackageFile *out, unsigned capacity) {
         memcpy(&size,nul+1,4);
         p = nul+5;
         if (!size || size > (size_t)(end-p)) goto fail;
+        if (gcc && !strncmp(path,"/bin/",5)) {
+            EdosExecHeader h;
+            if (size < sizeof h) goto fail;
+            memcpy(&h,p,sizeof h);
+            if (h.magic!=EDOS_MAGIC || h.version!=EDOS_VERSION || h.mem_size>EDOS_MAX_IMAGE ||
+                h.file_size>h.mem_size || h.entry_offset>=h.file_size ||
+                h.reloc_offset!=sizeof h+h.file_size || h.reloc_offset+(uint64_t)h.reloc_count*8!=size)
+                goto fail;
+        }
+        if (gcc && !strncmp(path,"/usr/lib64/",11) &&
+            (size<8 || memcmp(p,"!<arch>\n",8))) goto fail;
         strcpy(out[i].path,path);
         out[i].tree = 1;
         out[i].size = size;
@@ -399,8 +435,8 @@ int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*p
     int cargo = !strcmp(path, "/usr/bin/cargo.exe");
     int tree = !strcmp(path,"/usr/bin/perl.exe") || !strcmp(path,"/usr/bin/autoreconf");
     if (capacity < (package->binary ? package->binary : 1)) return 0;
-    unsigned limit = tree ? 16u<<20 : rust ? 96u<<20 : gcc ? 32u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
-    work->tarLimit = tree ? 32u<<20 : rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 80u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
+    unsigned limit = tree ? 16u<<20 : rust ? 96u<<20 : gcc ? 48u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
+    work->tarLimit = tree ? 32u<<20 : rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 132u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
     free(work->tar);
     free(work->gzip);
     work->tar = NULL;
@@ -421,7 +457,7 @@ int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*p
     if (package->binary) {
         free(work->gzip);
         work->gzip = NULL;
-        int count = tree ? treeFiles(path, out, capacity) : binaryFiles(package, out);
+        int count = (tree || gcc) ? treeFiles(path, out, capacity) : binaryFiles(package, out);
         free(work->tar);
         work->tar = NULL;
         return count;
