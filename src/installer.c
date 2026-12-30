@@ -1202,7 +1202,7 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
                  (int)i==git ? "Git (HTTPS clone and fetch, 4 MiB)" :
                  (int)i==rust ? "Rust compiler, linker and sysroot (201 MiB)" :
                  (int)i==cargo ? "Cargo (19 MiB, selects Git and rustc)" :
-                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC, G++, libgcc, libstdc++ and binutils (110 MiB)" :
+                 !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC/G++, libgcc, libstdc++ + binutils (110M)" :
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
                  items[i].installed ? "On disk" : PackageBinaryFile(items[i].path) ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");

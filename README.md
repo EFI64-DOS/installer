@@ -271,23 +271,19 @@ The GNU Wget HTTPS subset ships as `/bin/wget.exe` with the required userland.
 
 ## Optional GCC and GNU binutils
 
-Select **GCC 17 C and C++ compilers** during installation or in Add Features.
-Setup downloads a pinned archive from EFI64-DOS/gnu and checks the SHA-256
-lock and EDOS headers before writing GCC, G++, CC, C++, CPP, CC1 and CC1PLUS
-to `/bin`. Allow 74 MiB on EFS. TinyCC remains installed for assembly and
-linking. Use `g++ hello.cpp -o hello.exe` for freestanding C++ programs.
-The package does not include libstdc++.
+Select the GCC/G++ option during installation or in Add Features.
+Setup downloads a pinned archive from EFI64-DOS/gnu, checks the SHA-256
+lock on both parts, validates the paths, EDOS headers and archive magic,
+then installs GCC, G++, the compiler frontends and GNU binutils under
+`/bin`. The C++ and intrinsic headers go into `/usr/include` and the
+static archives into `/usr/lib64`. Allow 120 MiB free on EFS.
+Use `g++ hello.cpp -o hello.exe` for C++ with exceptions and RTTI.
 
-Rerun Setup to add missing files after an interrupted installation. Existing
-files must match the pinned bytes. Setup can also upgrade the two unmodified
-programs from the previous C-only package da7129d. It verifies each old
-file before replacing it.
-
-Select **GNU binutils** separately or together with GCC. Setup checks the
-pinned archive and installs AS, LD, AR, RANLIB, NM, SIZE, STRINGS, OBJCOPY,
-OBJDUMP and STRIP in /bin and libedoscrt.a in /usr/lib64. Allow 11 MiB.
-Use `gcc -fuse-ld=bfd` to select GNU as and ld. The installer carries only
-the catalog entry. Both toolchain downloads require a network connection.
+Rerun Setup after an interrupted installation. It verifies existing files
+before replacement and recognizes unmodified files from the previous
+C-only, GCC/G++ and binutils packages. Update older installations first
+to obtain the matching musl archive. GNU binutils also remains selectable
+on its own. Selecting both downloads the combined toolchain once.
 
 ## Add features after installation
 
