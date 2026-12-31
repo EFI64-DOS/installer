@@ -231,20 +231,6 @@ static OsApi compilerApi = {
 };
 
 static const char providerPath[]="C:/bin/OPENSSL.EXE";
-static int streamClose(int fd) { return 0; }
-static off_t streamSeek(int fd,off_t delta,int how) { return fail(ESPIPE); }
-static int streamStat(int fd,struct stat *out) { return fail(EBADF); }
-static int streamPath(const char *name,struct stat *out) { return fail(ENOENT); }
-static const OsFileApi streams = {
-    TlsOpen,TlsRead,TlsWrite,streamSeek,streamClose,streamStat,streamPath,syncFile,noDir
-};
-int RunTlsFilter(const char *host,const char *path,const uint8_t *image,size_t size) {
-    OsApi api=compilerApi;
-    api.Files=&streams;
-    char *args[]={(char *)path,(char *)host,NULL};
-    FsSerialPrintf("TLS service %s\n",path);
-    return ExecEdosProgram(image,size,args,&api,path);
-}
 int SetupTlsFilter(const char *host) {
     return RunTlsFilter(host,providerPath,work->provider.bytes,work->provider.size);
 }

@@ -19,9 +19,10 @@ Passwords accept 8–127 printable ASCII characters. Esc cancels the form.
 
 Setup creates the first user with UID 1000, primary group admin (GID 1000),
 and a private home directory. Use your password with `sudo -i` to administer
-the system. Fresh installations include `Defaults pwfeedback` in
+the system. Fresh installations include `Defaults pwfeedback` and `Defaults lecture = once` in
 `/etc/sudoers` so sudo shows asterisks while you type. This reveals the
-length of the password. Root password login starts locked. Updates and additional
+length of the password. The sudo reminder stops after each user’s first
+successful sudo authentication. Root password login starts locked. Updates and additional
 components skip the form and leave existing account files in place.
 
 ## Graphical Setup (experimental)

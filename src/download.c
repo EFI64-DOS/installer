@@ -217,7 +217,12 @@ static int transfer(Exchange *x,const char *host,uint16_t port,
         goto done;
     }
     active=x;
-    int rc=image ? RunTlsFilter(host,path,image,size) : SetupTlsFilter(host);
+    int rc;
+#ifdef EDOS_DIRECT_BOOT
+    rc=RunTlsFilter(host,path,image,size);
+#else
+    rc=image ? RunTlsFilter(host,path,image,size) : SetupTlsFilter(host);
+#endif
     active=NULL;
     free(x->roots);
     FsSerialPrintf("TLS service exit %d bytes %u\n",rc,(unsigned)x->used);
@@ -290,6 +295,7 @@ int TlsClient(const char *host,uint16_t port,const void *request,size_t length,
     return client(host,port,request,length,response,capacity,NULL);
 }
 
+#ifndef EDOS_DIRECT_BOOT
 int ReleaseGet(const char *host,const char *path,uint8_t *buf,size_t limit,
                int (*consume)(const uint8_t *,size_t),int json) {
     char request[2048];
@@ -325,3 +331,5 @@ int GithubArchive(const char *repo, const char *revision, uint8_t *data, size_t 
     data[x.used]=0;
     return rc>0 && body(data,x.used,length);
 }
+
+#endif

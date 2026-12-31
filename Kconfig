@@ -1,0 +1,1 @@
+comment "Direct boot omits Setup, the partition editor and remote package manifest"

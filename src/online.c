@@ -199,7 +199,7 @@ Efs *DownloadRelease(const SetupRelease *r,void (*progress)(unsigned,unsigned)) 
     if (sectors>65535 || !blocks || blocks>8192 || sectors+blocks*8>(entry[6]+256u*entry[7])) goto fail;
     iso.offset=lba*2048+sectors*512;
     if (iso.offset+blocks*4096>iso.received || iso.offset+blocks*4096>PAGES*PAGE_BYTES) goto fail;
-    EfsDevice dev={NULL,blocks,readBlock,NULL,NULL};
+    EfsDevice dev={NULL,blocks,readBlock,NULL,NULL,NULL};
     Efs *fs=NULL;
     if (efs_mount(&fs,&dev)) goto fail;
     efs_dos_lookup(fs);

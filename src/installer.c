@@ -944,7 +944,7 @@ static int provision(Efs *fs,const Identity *id) {
         configFile(fs,"/etc/hostname",0644,"%s\n",id->host) &&
         configFile(fs,"/etc/group",0644,"root:x:0:\nadmin:x:1000:%s\n",id->login) &&
         configFile(fs,"/etc/gshadow",0600,"root:!::\nadmin:!::%s\n",id->login) &&
-        configFile(fs,"/etc/sudoers",0440,"Defaults pwfeedback\nroot ALL=(ALL:ALL) ALL\n%%admin ALL=(ALL:ALL) ALL\n") &&
+        configFile(fs,"/etc/sudoers",0440,"Defaults pwfeedback\nDefaults lecture = once\nroot ALL=(ALL:ALL) ALL\n%%admin ALL=(ALL:ALL) ALL\n") &&
         configFile(fs,"/etc/shadow",0600,"root:!:::::::\n%s:%s::0::7:::\n",id->login,id->encoded) &&
         configFile(fs,"/etc/passwd",0644,"root:x:0:0:root:/home/root:/bin/sh.exe\n"
             "%s:x:1000:1000:%s:%s:/bin/sh.exe\n",id->login,id->full,home);
@@ -981,7 +981,7 @@ static void meter(const char *units, unsigned done, unsigned total) {
 
 // Snapshot all inputs before formatting. Only the manifest's system files
 // are installed, never private files added to C: after boot.
-enum { FILE_CAPACITY = MENU_LIMIT + 4 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT + 2 * TREE_LIMIT };
+enum { FILE_CAPACITY = MENU_LIMIT + 7 + PACKAGE_TOTAL + USERLAND_COUNT + INIT_COUNT + 2 * TREE_LIMIT };
 
 static int addFile(Source *src, const char *path) {
     if (src->count >= FILE_CAPACITY || path[0] != '/' || strlen(path) > 253 || strchr(path, '\\') ||
@@ -1204,7 +1204,7 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
                  (int)i==cargo ? "Cargo (19 MiB, selects Git and rustc)" :
                  !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC/G++, libgcc, libstdc++ + binutils (110M)" :
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
-                 !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "runit (required)" : items[i].path,
+                 !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "Init and login services (required)" : items[i].path,
                  items[i].installed ? "On disk" : PackageBinaryFile(items[i].path) ? "GitHub binary" : items[i].remote ? "GitHub + compile" : "Setup media");
         if (graphical) GuiSetupScroll(first,count);
         dialogLine(16, TITLE, "Component %u of %u", cursor + 1, count);
@@ -1277,7 +1277,10 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
         } else if (items[i].selected && !addFile(src, items[i].path)) return 0;
         if (features) continue;
         if (!strcmp(items[i].path,"/bin/TCC.EXE") &&
-            !addFile(src,"/usr/share/SDK-LICENSE.txt")) return 0;
+            (!addFile(src,"/usr/share/SDK-LICENSE.txt") ||
+             !addFile(src,"/usr/include/zlib.h") ||
+             !addFile(src,"/usr/include/zconf.h") ||
+             !addFile(src,"/usr/lib/pkgconfig/zlib.pc"))) return 0;
         if (!strcmp(items[i].path,"/bin/OPENSSL.EXE") &&
             (!addFile(src,"/usr/lib64/libcrypto.dynll") || !addFile(src,"/usr/lib64/libssl.dynll"))) return 0;
         int n = snprintf(selected + used, sizeof(selected) - used, "%s%s\n",
@@ -1388,7 +1391,7 @@ static int addFeature(const File *file) {
     for (unsigned i = 0; i < 100; ++i) {
         snprintf((char *)temp, sizeof temp, "C:/SETUP%u.TMP", i);
         if (FsFindPath(temp, &entry)) continue;
-        if (!FsCreateMode(temp, 0, &entry, (!strncmp(file->path,"/usr/include/",13) || !strncmp(file->path,"/usr/lib",8) || !strncmp(file->path,"/usr/share/",11)) ? 0644 : 0755)) return 0;
+        if (!FsCreateMode(temp, 0, &entry, strcmp(file->path,"/usr/lib/ld-musl-x86_64.so.1") && (!strncmp(file->path,"/usr/include/",13) || !strncmp(file->path,"/usr/lib",8) || !strncmp(file->path,"/usr/share/",11)) ? 0644 : 0755)) return 0;
         if (!FsWriteFile(&entry, file->bytes, file->size) || !FsFlushWrites() ||
             !FsRenamePath(temp, target)) {
             FsDeletePath(temp);
@@ -1617,6 +1620,8 @@ static int targetRead(void *ctx, uint64_t b, void *data) {
     return b >= p.count / 8 || !DiskReadSectors(t->disk, p.start + b * 8, 8, data);
 }
 
+static int flush_efs(void *ctx) { return !DiskFlush(((Target *)ctx)->disk); }
+
 static int targetWrite(void *ctx, uint64_t b, const void *data) {
     Target *t = ctx;
     Part p = t->parts[t->efs];
@@ -1659,7 +1664,9 @@ static int populate(Efs *fs, Source *src) {
             if (rc && rc != EFS_EXISTS)
                 return 0;
         }
-        if (efs_create(fs, file->path, EFS_FILE) ||
+        int loader = !strcmp(file->path,"/usr/lib/ld-musl-x86_64.so.1");
+        if ((loader ? efs_create_as(fs,file->path,EFS_FILE,0,0,0755) :
+                      efs_create(fs,file->path,EFS_FILE)) ||
             efs_write(fs, file->path, 0, file->bytes, file->size))
             return 0;
         meter("Files copied", i+1, src->count);
@@ -1789,7 +1796,7 @@ done:
 static int install(Target *t, Source *src) {
     meter("Files copied", 0, src->count);
     progress("Formatting EFS and copying system files...");
-    EfsDevice dev = {t, t->parts[t->efs].count / 8, targetRead, targetWrite, NULL};
+    EfsDevice dev = {t, t->parts[t->efs].count / 8, targetRead, targetWrite, NULL, flush_efs};
     EfsSuperblock sb;
     if (efs_format(&dev, 4096) || targetRead(t, 0, &sb))
         return 0;
@@ -1892,7 +1899,7 @@ static void finish(Target *t, int ok) {
 // medium and supplies all trusted file names, executable bytes and recipes.
 static Efs *openTarget(Target *t, int writable) {
     Part p = t->parts[t->efs];
-    EfsDevice dev = {t, p.count / 8, targetRead, writable ? targetWrite : NULL, NULL};
+    EfsDevice dev = {t, p.count / 8, targetRead, writable ? targetWrite : NULL, NULL, flush_efs};
     Efs *fs = NULL;
     if (efs_mount(&fs, &dev)) return NULL;
     efs_dos_lookup(fs);
@@ -2003,7 +2010,8 @@ static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
         int rc = efs_lstat(fs, f->path, &old);
         if (!rc) {
             if (old.mode != EFS_FILE) goto done;
-            if (!adding && (!strncmp(f->path, "/etc/runit/", 11) ||
+            if (!adding && (!strcmp(f->path,"/etc/login.defs") || !strncmp(f->path, "/etc/runit/", 11) ||
+                !strncmp(f->path, "/etc/systemd/", 13) ||
                 !strncmp(f->path, "/etc/service/", 13) || !strcmp(f->path, "/DEMO.C"))) continue;
             if (old.uid || (old.flags & EFS_IMMUTABLE)) goto done;
             int equal = matches(fs, f, &old);
@@ -2017,7 +2025,9 @@ static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
         if (efs_create(fs, temp, EFS_FILE)) goto done;
         strcpy(staged[i], temp);
         if (efs_write(fs, temp, 0, f->bytes, f->size)) goto done;
-        if (!rc && (old.flags & EFS_PERMISSIONS) &&
+        if (!strcmp(f->path,"/usr/lib/ld-musl-x86_64.so.1")) {
+            if (efs_setattr(fs,temp,0,0,0755)) goto done;
+        } else if (!rc && (old.flags & EFS_PERMISSIONS) &&
             efs_setattr(fs, temp, old.uid, old.gid, old.permissions)) goto done;
     }
     if (!DiskFlush(disk)) goto done;
