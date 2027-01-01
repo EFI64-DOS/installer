@@ -2,6 +2,11 @@
 
 This component builds into the kernel so the installer can access the disk drivers. Choose **Install EFI64-DOS** on the installation medium to start the ncurses disk installer. Setup removes both installer entries from the target ESP while preserving the other menu entries and the original medium. See the [system guide](https://github.com/EFI64-DOS/system#install-efi64-dos) for drive selection and partitioning. Back up the target before confirming any write.
 
+Custom Setup and Add Features offer MPV as an optional epkg package. Setup
+downloads the same pinned ustar archive listed by epkg, verifies its catalog
+digest, and installs MPV, Fontconfig configuration, Noto Sans and license
+notices. Express Setup and the ISO contain no MPV executable.
+
 ## Account and hostname
 
 Fresh installs and full reinstalls ask for a full name, login name, hostname

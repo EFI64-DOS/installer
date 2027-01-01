@@ -1202,6 +1202,7 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
                  (int)i==git ? "Git (HTTPS clone and fetch, 4 MiB)" :
                  (int)i==rust ? "Rust compiler, linker and sysroot (201 MiB)" :
                  (int)i==cargo ? "Cargo (19 MiB, selects Git and rustc)" :
+                 !strcmp(items[i].path,"/usr/bin/MPV.EXE") ? "MPV video player (epkg package)" :
                  !strcmp(items[i].path,"/bin/GCC.EXE") ? "GCC/G++, libgcc, libstdc++ + binutils (110M)" :
                  !strcmp(items[i].path,"/bin/LD.EXE") ? "GNU binutils (10 MiB, as, ld and tools)" :
                  !strcmp(items[i].path, "Userland") ? "Bash, GNU and native utilities (required)" : !strcmp(items[i].path,"runit") ? "Init and login services (required)" : items[i].path,

@@ -277,9 +277,19 @@ static int client(const char *host,uint16_t port,const void *request,size_t leng
         uint64_t sample;
         rc=0;
         if (!ClockHasTimeSample()) {
-            int adapter=IpActive();
-            rc=NtpQueryHost(adapter<0 ? 0 : adapter,"pool.ntp.org",&sample);
-            if (!rc) ClockSetRealtime(sample);
+            static int triedNtp;
+            if (!triedNtp) {
+                int adapter=IpActive();
+                triedNtp=1;
+                rc=NtpQueryHost(adapter<0 ? 0 : adapter,"pool.ntp.org",&sample);
+                if (!rc) ClockSetRealtime(sample);
+            }
+            // A plausible motherboard RTC is enough to validate HTTPS
+            // certificates when the NTP pool is temporarily unreachable.
+            if (!ClockHasTimeSample()) {
+                uint64_t rtc=ClockReference();
+                rc=rtc>=1609459200ull && rtc<4102444800ull ? 0 : -ENODATA;
+            }
         }
         if (!rc) rc=transfer(&x,host,port,path,image,file.FileSize);
     }

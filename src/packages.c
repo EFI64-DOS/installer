@@ -398,6 +398,91 @@ fail:
     return 0;
 }
 
+// MPV is the same SHA-256 locked ustar package consumed by epkg.  The GitHub
+// source archive contains only this package file; no binary lives on the ISO.
+static int mpvFiles(const Package *package, PackageFile *out, unsigned capacity) {
+    if (work->count != 1 || capacity < package->binary) return 0;
+    const char *receiptPath="/var/lib/epkg/installed/mpv.list";
+    unsigned receiptIndex=0;
+    while (receiptIndex<package->binary && strcmp(package->outputs[receiptIndex],receiptPath))
+        receiptIndex++;
+    if (receiptIndex==package->binary || package->binary>=32) return 0;
+    const uint8_t *p = work->files[0].bytes;
+    const uint8_t *end = p + work->files[0].size;
+    unsigned seen = 0;
+    while (end - p >= 1024 && p[0]) {
+        if (memcmp(p + 257, "ustar", 5) || (p[156] != '0' && p[156] != 0) || p[345]) goto fail;
+        char name[101];
+        memcpy(name,p,100); name[100]=0;
+        size_t nameLen=strnlen(name,100);
+        if (!nameLen || nameLen==100) goto fail;
+        unsigned index=0;
+        for (; index<package->binary; ++index)
+            if (strlen(package->outputs[index]+1)==nameLen &&
+                !memcmp(package->outputs[index]+1,name,nameLen)) break;
+        if (index==package->binary || index==receiptIndex || (seen & (1u<<index))) goto fail;
+        uint64_t size=0;
+        for (unsigned j=124;j<136 && p[j] && p[j]!=' ';++j) {
+            if (p[j]<'0' || p[j]>'7' || size>(UINT32_MAX>>3)) goto fail;
+            size=(size<<3)+(p[j]-'0');
+        }
+        uint64_t padded=(size+511)&~511ull;
+        if (!size || padded>(uint64_t)(end-p-512)) goto fail;
+        const uint8_t *bytes=p+512;
+        if (!strcmp(package->outputs[index],"/usr/bin/MPV.EXE")) {
+            if (size<64 || memcmp(bytes,"\x7f" "ELF",4) || bytes[4]!=2 || bytes[5]!=1 ||
+                bytes[18]!=62 || bytes[19]!=0) goto fail;
+        }
+        PackageFile *file=&out[index];
+        strcpy(file->path,package->outputs[index]);
+        file->size=size;
+        file->tree=1;
+        file->bytes=HeapTryAlloc(size);
+        if (!file->bytes) goto fail;
+        memcpy(file->bytes,bytes,size);
+        seen|=1u<<index;
+        p+=512+padded;
+    }
+    if (end-p<1024 || p[0] ||
+        seen != (((1u<<package->binary)-1) & ~(1u<<receiptIndex))) goto fail;
+    // Seed epkg's ownership record so an MPV installed by Setup can later be
+    // upgraded or removed with epkg without redownloading it first.
+    char receipt[2048];
+    size_t used=0;
+    int n=snprintf(receipt,sizeof receipt,"0.42.0\n");
+    if (n<0 || (size_t)n>=sizeof receipt) goto fail;
+    used=n;
+    static const char digits[]="0123456789abcdef";
+    for (unsigned i=0;i<package->binary;i++) {
+        if (i==receiptIndex) continue;
+        struct sha256 hash;
+        uint8_t digest[32];
+        char hex[65];
+        sha256_init(&hash);
+        sha256_update(&hash,out[i].bytes,out[i].size);
+        sha256_sum(&hash,digest);
+        for (unsigned j=0;j<32;j++) {
+            hex[j*2]=digits[digest[j]>>4];
+            hex[j*2+1]=digits[digest[j]&15];
+        }
+        hex[64]=0;
+        n=snprintf(receipt+used,sizeof receipt-used,"%s %s\n",out[i].path,hex);
+        if (n<0 || (size_t)n>=sizeof receipt-used) goto fail;
+        used+=n;
+    }
+    PackageFile *record=&out[receiptIndex];
+    strcpy(record->path,receiptPath);
+    record->size=used;
+    record->tree=1;
+    record->bytes=HeapTryAlloc(used);
+    if (!record->bytes) goto fail;
+    memcpy(record->bytes,receipt,used);
+    return package->binary;
+fail:
+    for (unsigned i=0;i<package->binary;i++) { free(out[i].bytes); out[i].bytes=NULL; }
+    return 0;
+}
+
 int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*progress)(const char *)) {
     const Package *package = findPackage(path);
     if (!package) return 0;
@@ -405,8 +490,13 @@ int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*p
         progress("Acquiring DHCP lease and setting UTC for HTTPS...");
         uint64_t sample;
         if (!ClockHasTimeSample()) {
-            if (NtpQueryHost(0, "pool.ntp.org", &sample)) return 0;
-            ClockSetRealtime(sample);
+            if (!NtpQueryHost(0, "pool.ntp.org", &sample)) {
+                ClockSetRealtime(sample);
+            } else {
+                uint64_t rtc=ClockReference();
+                if (rtc<1609459200ull || rtc>=4102444800ull || IpDhcp(0))
+                    return 0;
+            }
         } else if (IpDhcp(0)) return 0;
         work = HeapTryAlloc(sizeof(*work));
         if (!work) return 0;
@@ -419,10 +509,11 @@ int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*p
     int gcc = !strcmp(path, "/bin/GCC.EXE");
     int rust = !strcmp(path, "/usr/bin/rustc.exe");
     int cargo = !strcmp(path, "/usr/bin/cargo.exe");
+    int mpv = !strcmp(path, "/usr/bin/MPV.EXE");
     int tree = !strcmp(path,"/usr/bin/perl.exe") || !strcmp(path,"/usr/bin/autoreconf");
     if (capacity < (package->binary ? package->binary : 1)) return 0;
-    unsigned limit = tree ? 16u<<20 : rust ? 96u<<20 : gcc ? 48u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
-    work->tarLimit = tree ? 32u<<20 : rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 132u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
+    unsigned limit = mpv ? 80u<<20 : tree ? 16u<<20 : rust ? 96u<<20 : gcc ? 48u<<20 : cargo ? 12u<<20 : package->binary ? 8u<<20 : GZIP_LIMIT;
+    work->tarLimit = mpv ? 104u<<20 : tree ? 32u<<20 : rust ? 208u<<20 : cargo ? 24u<<20 : gcc ? 132u<<20 : package->binary ? 12u<<20 : TAR_LIMIT;
     free(work->tar);
     free(work->gzip);
     work->tar = NULL;
@@ -443,7 +534,8 @@ int PackageBuild(const char *path, PackageFile *out, unsigned capacity, void (*p
     if (package->binary) {
         free(work->gzip);
         work->gzip = NULL;
-        int count = (tree || gcc) ? treeFiles(path, out, capacity) : binaryFiles(package, out);
+        int count = mpv ? mpvFiles(package,out,capacity) :
+                    (tree || gcc) ? treeFiles(path, out, capacity) : binaryFiles(package, out);
         free(work->tar);
         work->tar = NULL;
         return count;
