@@ -800,7 +800,7 @@ void RunSetup(void) {
 }
 
 typedef PackageFile File;
-enum { MENU_LIMIT = 80 };
+enum { MENU_LIMIT = 96 };
 
 static const char *const userlandFiles[] = {
 #include "userland.inc"
@@ -1308,14 +1308,14 @@ static int chooseFiles(Source *src, int features, Efs *targetFs) {
     return 1;
 }
 
-// Allow the two original, unmodified programs from the C-only package
-// da7129d to upgrade when the user selects the expanded compiler package.
-static const char *oldCompiler(const char *path,uint64_t size) {
+// Only exact, unmodified files from known published packages may be replaced.
+// This includes the original C-only compiler and the previous Git package.
+static const char *oldPackage(const char *path,uint64_t size) {
     if(size==36568416 && !strcmp(path,"/bin/CC1.EXE"))
         return "5e2bc2ec463223be5be2eaae76aabfe7038c9b389f8fa7c56c09e57775714b5e";
     if(size==61016 && !strcmp(path,"/bin/GCC.EXE"))
         return "e1b1d1cfeb404ea2f7280bdd1a5eeffb64e8eb506c861fa95731af13575de3a3";
-    // Previously published compiler and binutils packages (86f9110, ace93ed).
+    // Previously published compiler, binutils, and Git packages.
     static const struct { const char *path; uint64_t size; const char *sha; } previous[]={
         {"/bin/C++.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
         {"/bin/CC.EXE", 65304, "5a06184cd6b593b7dde39c7838544e69d98be7f555b6908ad9b9295818229104"},
@@ -1335,13 +1335,16 @@ static const char *oldCompiler(const char *path,uint64_t size) {
         {"/bin/STRINGS.EXE", 764688, "ff78c21293e392d0112d44da2b65ed5f9456e8641b6d59126cee1ae7bcc295e8"},
         {"/bin/STRIP.EXE", 781208, "b2f2ce4841ff08e6396a3b9f7dffaa25a6a6ebaf3ba4e885acc4216d4a61cf13"},
         {"/usr/lib64/libedoscrt.a", 19732, "d8e536832336df868827360163fa2d53664b15340923ab23b005d123e600e4e8"},
+        {"/usr/share/GIT-LICENSE.txt", 53986, "b7e4d1689caea118696e0a4ec153925cad7a7e891e62f1f62cacca7b934178e6"},
+        {"/usr/bin/git-remote-https.exe", 70872, "aa4cee9517b48a97ec72eee6a1126f6d649e74e3c9c516187818c1fef3599754"},
+        {"/usr/bin/git.exe", 3369184, "2d69749cc09d60d7a83bd61bf8a963804cf32783ec18b6da08b58634e733c7d3"},
     };
     for (unsigned i=0;i<sizeof previous/sizeof *previous;i++)
         if (size==previous[i].size && !strcmp(path,previous[i].path)) return previous[i].sha;
     return NULL;
 }
-static int compilerMatches(Efs *fs,const char *path,size_t size,const UINT8 *bytes) {
-    const char *expected=oldCompiler(path,size),*hex="0123456789abcdef";
+static int previousPackageMatches(Efs *fs,const char *path,size_t size,const UINT8 *bytes) {
+    const char *expected=oldPackage(path,size),*hex="0123456789abcdef";
     if(!expected) return 0;
     struct sha256 hash;
     uint8_t block[8192],digest[32];
@@ -1379,12 +1382,12 @@ static int addFeature(const File *file) {
         // A previous interruption may have left a verified package member in place.
         if (!binary) return 0;
         if (entry.IsDirectory || entry.uid || (entry.permissions&0022)) return 0;
-        if (entry.FileSize!=file->size && !oldCompiler(file->path,entry.FileSize)) return 0;
+        if (entry.FileSize!=file->size && !oldPackage(file->path,entry.FileSize)) return 0;
         UINT8 *data=HeapTryAlloc(entry.FileSize);
         if (!data) return 0;
         int readOk=FsReadFile(&entry,data,entry.FileSize)==entry.FileSize;
         int same=readOk && entry.FileSize==file->size && !memcmp(data,file->bytes,file->size);
-        int upgrade=readOk && !same && compilerMatches(NULL,file->path,entry.FileSize,data);
+        int upgrade=readOk && !same && previousPackageMatches(NULL,file->path,entry.FileSize,data);
         free(data);
         if (!upgrade) return same;
     }
@@ -2018,7 +2021,7 @@ static int applyFiles(unsigned disk, Efs *fs, Source *src, int adding) {
             if (equal < 0) goto done;
             if (equal) continue;
             if (adding && ((old.permissions&0022) ||
-                !compilerMatches(fs,f->path,old.size_bytes,NULL))) goto done;
+                !previousPackageMatches(fs,f->path,old.size_bytes,NULL))) goto done;
         } else if (rc != EFS_NOTFOUND) goto done;
         char temp[24];
         snprintf(temp, sizeof temp, "/SETUP-%u.NEW", i);
